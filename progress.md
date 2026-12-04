@@ -1,3 +1,48 @@
+## How you build: click-together joints (2026-12-04)
+
+Why: Ben's verdict on the hold-and-aim controls was blunt: "the controls are horrible for a
+builder game. It could become something so cool, like add wires, batteries, small LEDs, make
+your own doll house furniture by splitting up sticks... but the controls, they don't match."
+Dragging a stick, then aiming its amber ends, lifting an arrow and rolling a ring asked the
+player to solve 3D orientation by hand for every stick. Of three directions offered, Ben
+picked **click-together joints** (the Kerbal / Besiege / LEGO-style snap point).
+
+What changed (the world, physics, glue, cut, BUILD/RUN, save, look and sound are kept):
+
+- `src/parts.js` is the part registry and the joint rules. Every part declares attach nodes
+  (a stick: both broad faces at 0, ¼, ½, ¾, 1 between the end-cap centres, plus each end);
+  rules name which node kinds meet: **lap** (face/face, 90° default), **butt** (end/face
+  either way, 0°), **apex** (end/end, 60° default). A wire, battery or LED is a new entry.
+- `src/builder.js` owns the armed part: a bodiless translucent ghost (warm = fits, grey-red =
+  blocked by a shrunk-box clearance query), snapping within 18 px (mouse) / 28 px (touch) of a
+  node with a tick and a ring, Turn in 15° steps, Fit through every valid fit at that node
+  (ranked: clear, then grounded, then the rule's preference), Stand (lying / standing /
+  leaning 30°) and a soft 5 mm grid away from nodes. An apex's free foot settles onto the mat
+  within ±8° of the step. Placing spawns the part, glues it at the joint (and to anything it
+  touches at a node), applies ±0.5° / ±0.3 mm handmade jitter, and is one undo step.
+- Selecting a placed part opens a context bar (Move, Whole, Turn, Copy, Cut, Glue/Unglue,
+  Delete), clamped on screen and clear of the chrome. Move lifts it (or its glued piece)
+  back into the ghost; Cancel restores the exact table. Cut snaps to ¼ ⅓ ½ ⅔ ¾ and centres
+  the kerf on a snapped mark, so halves come out equal.
+- The camera no longer competes: right-drag orbits, middle / Shift+right pans, the wheel
+  zooms (Shift+wheel turns the ghost), left-drag orbits only when nothing is armed. Touches
+  never reach OrbitControls: one finger is the builder's, two fingers pan / pinch / twist.
+  A phone ghost parks when the finger lifts and waits for ✓ Place. A View button cycles 1–4.
+- Removed: `src/handles.js`, the aim / lift / roll gestures, BUILD drag-to-move, the glue and
+  snip tool modes, stamp / D-sweep. RUN keeps grab-and-throw.
+- Help and hints regenerate from `COMMANDS`; first visit says "Pick a stick from the tray,
+  then tap where it goes." Test hooks: `api.pickPart / ghost / nodes / placeAtScreen /
+  attachTo / turn / fit / stand / contextAction / cutAt`, and `render_game_to_text` now
+  carries the ghost and the selection.
+
+Verified in Chromium with Playwright, real pointer and touch events (CDP touch for drags,
+pinch and twist): at 1280×800 (mouse) and 390×844 (isMobile, hasTouch) a lean-to (two
+sticks on the mat meeting at an APEX, a ridge lapped across) and a tiny table (a stick cut
+into quarters with Cut, a top butt-jointed on one leg, three more legs hung under it) were
+built, RUN for 5 s of simulated time, and stood (every stick within 1 mm). Layout checks at
+390×844, 375×812 and 844×390: no overlap between tray, daylight dial, hint, context and
+placing bars; every touch target at least 44 px. Zero console errors.
+
 Original prompt: "The floor is yours." — perform a full assessment and level-up of this mature project with real users.
 
 ## Working notes
