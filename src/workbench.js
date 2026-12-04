@@ -17,6 +17,11 @@ export function createWorkbench(ctx) {
     placeBar:q('place-bar'), contextBar:q('context-bar'),
     pbPlace:q('pb-place'), pbTurn:q('pb-turn'), pbFit:q('pb-fit'), pbStand:q('pb-stand'), pbCancel:q('pb-cancel'),
   };
+  els.soundIcon = els.sound.querySelector('use');
+  // read once at boot and on change, never per frame
+  const rm = matchMedia('(prefers-reduced-motion: reduce)');
+  let reduced = rm.matches;
+  if (rm.addEventListener) rm.addEventListener('change', e => { reduced = e.matches; });
   let actions = {};
   const run = name => (...args) => { if (actions[name]) actions[name](...args); };
 
@@ -27,10 +32,21 @@ export function createWorkbench(ctx) {
     b.className = 'tool'; b.type = 'button'; b.dataset.part = part.kind;
     b.setAttribute('aria-pressed', 'false');
     b.title = `${part.label} (${part.key})`;
-    b.innerHTML = `<span class="glyph" aria-hidden="true">${part.icon}</span><span class="label">${part.label}</span>`;
+    // the part drawn small from the sprite (the glyph when it has no art), on a kraft tab;
+    // a phone shows the short name, a desktop its shortcut key
+    const art = part.art ? `<svg class="part"><use href="#${part.art}"/></svg>` : part.icon;
+    const key = part.key ? `<span class="key" aria-hidden="true">${part.key.replace('Shift+', '⇧')}</span>` : '';
+    b.innerHTML = `<span class="glyph" aria-hidden="true">${art}</span>` +
+      `<span class="label tab"><span class="long">${part.label}</span><span class="short">${part.short || part.label}</span></span>${key}`;
     b.addEventListener('click', () => run('pickPart')(part.kind));
     els.trayParts.appendChild(b);
     partButtons.set(part.kind, b);
+  }
+  // an empty tray says where to start: the Stick lifts twice on first load, then rests
+  const first = els.trayParts.firstElementChild;
+  if (first && !reduced){
+    first.classList.add('nudge');
+    first.addEventListener('animationend', e => { if (e.animationName === 'nudge') first.classList.remove('nudge'); });
   }
 
   els.mode.addEventListener('click', run('toggleMode'));
@@ -72,26 +88,46 @@ export function createWorkbench(ctx) {
   // the help sheet is generated from the command registry, for this device
   // touch: one column of touch bindings (rows with none are left out); mouse: the mouse
   // binding and the keyboard binding side by side
+  const SVG = 'http://www.w3.org/2000/svg';
+  function icon(id){
+    const svg = document.createElementNS(SVG, 'svg'); svg.setAttribute('class', 'ico'); svg.setAttribute('aria-hidden', 'true');
+    const use = document.createElementNS(SVG, 'use'); use.setAttribute('href', `#${id}`); svg.appendChild(use);
+    return svg;
+  }
+  const HELP_ICON = { pick:'i-stand', join:'i-whole', free:'i-move', place:'i-place', turn:'i-turn', flip:'i-fit',
+    fit:'i-fit', stand:'i-stand', cancel:'i-cancel', select:'i-move', move:'i-move', copy:'i-copy', cut:'i-cut',
+    glue:'i-glue', nudge:'i-move', orbit:'i-view', pan:'i-view', zoom:'i-view', view:'i-view', reveal:'i-run',
+    throw:'i-run', undo:'i-undo', photo:'i-sun', sound:'i-sound' };
   function renderHelp(device){
     els.helpList.textContent = '';
     const touch = device === 'touch';
     els.helpList.dataset.cols = touch ? '1' : '2';
     if (!touch){
       const head = document.createElement('li'); head.className = 'help-cols';
-      const l = document.createElement('div'), m = document.createElement('kbd'), k = document.createElement('kbd');
+      const i = document.createElement('div'), l = document.createElement('div'), m = document.createElement('kbd'), k = document.createElement('kbd');
       m.textContent = 'mouse'; k.textContent = 'keyboard';
-      head.append(l, m, k); els.helpList.appendChild(head);
+      head.append(i, l, m, k); els.helpList.appendChild(head);
     }
     for (const command of ctx.interaction.commands) {
       const b = command.bindings;
       if (touch && !b.touch) continue;
       const row = document.createElement('li');
+      row.append(HELP_ICON[command.id] ? icon(HELP_ICON[command.id]) : document.createElement('div'));
       const name = document.createElement('span'); name.textContent = command.label;
       const what = document.createElement('small'); what.textContent = command.hint;
       const left = document.createElement('div'); left.append(name, what);
       row.append(left);
-      for (const text of touch ? [b.touch] : [b.mouse || '—', b.keyboard || '—']){
-        const key = document.createElement('kbd'); key.textContent = text; row.append(key);
+      const cells = touch ? [[b.touch, 'm']] : [[b.mouse || '—', 'm'], [b.keyboard || '—', 'k']];
+      for (const [text, kind] of cells){
+        const key = document.createElement('kbd');
+        key.className = text === '—' ? 'none' : kind;
+        if (kind === 'k' && text !== '—'){         // each key its own little keycap
+          text.split(' · ').forEach((k, i) => {
+            if (i) key.append(' · ');
+            const cap = document.createElement('kbd'); cap.textContent = k; key.append(cap);
+          });
+        } else key.textContent = text;
+        row.append(key);
       }
       els.helpList.appendChild(row);
     }
@@ -126,10 +162,65 @@ export function createWorkbench(ctx) {
     if (typeof s.selection.primary === 'string' && s.selection.primary.startsWith('doll-'))
       return 'Delete it, or press Run and throw it.';
     if (s.selection.primary != null) return 'Move, turn, copy, cut, glue or delete it.';
+    if (ctx.sticks && ctx.sticks.length === 0) return 'Nothing on the mat yet — pull a stick out of the tray.';
     return fresh ? `Pick a stick from the tray, then ${tap} where it goes.`
       : `Pick a part, or ${tap} one to edit it.`;
   }
   const cap = w => w[0].toUpperCase() + w.slice(1);
+
+  // ---------- the hint slip: rendered only when its words change ----------
+  // A leading joint name becomes a stamped tag, single keys become keycaps and the
+  // verbs on the placing bar are underlined. Built from text nodes, so the slip's
+  // textContent is exactly the hint string (the angle on the stamp is CSS content).
+  const BLOCKED = 'Doesn\'t fit there — try Turn.';
+  let warnUntil = 0, warnTimer = 0, hintKey = '', hintText = null;
+  const TOKENS = /(\b(?:Turn|Fit|Place)\b|(?<![\w↵])[RVSB↵](?![\w]))/;
+  function hintNodes(text){
+    const wrap = document.createElement('span'); wrap.className = 'hint-text';
+    let rest = text;
+    const m = /^(Lap|Butt|Apex) joint/i.exec(rest);
+    if (m){
+      const stamp = document.createElement('span'); stamp.className = 'stamp'; stamp.textContent = m[0];
+      wrap.appendChild(stamp); rest = rest.slice(m[0].length);
+      if (rest[0] === '.'){                  // the full stop stays in the words, out of sight
+        const dot = document.createElement('span'); dot.className = 'sr-only'; dot.textContent = '.';
+        wrap.appendChild(dot); rest = rest.slice(1).replace(/^ /, () => { wrap.appendChild(document.createTextNode(' ')); return ''; });
+      }
+    }
+    for (const part of rest.split(TOKENS)){
+      if (!part) continue;
+      if (/^(Turn|Fit|Place)$/.test(part)){ const b = document.createElement('b'); b.textContent = part; wrap.appendChild(b); }
+      else if (/^[RVSB↵]$/.test(part)){ const k = document.createElement('kbd'); k.textContent = part; wrap.appendChild(k); }
+      else wrap.appendChild(document.createTextNode(part));
+    }
+    return wrap;
+  }
+  function renderHint(s){
+    if (!s) return;
+    const blocked = performance.now() < warnUntil && s.armed && s.world === 'build';
+    const text = blocked ? BLOCKED : hintFor(s);
+    const warn = blocked || text.startsWith('Something is in the way');
+    const angle = !blocked && s.joint && s.angle != null ? `${Math.round(s.angle)}°` : '';
+    const key = `${text}|${warn}|${angle}`;
+    if (key === hintKey) return;
+    hintKey = key;
+    if (text !== hintText){
+      hintText = text;
+      els.hint.replaceChildren(hintNodes(text));
+      els.hint.classList.remove('restick');
+      if (!reduced && !warn){ void els.hint.offsetWidth; els.hint.classList.add('restick'); }
+    }
+    const stamp = els.hint.querySelector('.stamp');
+    if (stamp){ if (angle) stamp.dataset.angle = angle; else delete stamp.dataset.angle; }
+    els.hint.classList.toggle('warn', warn);
+  }
+  els.hint.addEventListener('animationend', () => els.hint.classList.remove('restick'));
+  // a Place that is refused says so on the slip for a moment
+  function warnBlocked(){
+    warnUntil = performance.now() + 1600;
+    renderHint(lastState);
+    clearTimeout(warnTimer); warnTimer = setTimeout(() => renderHint(lastState), 1650);
+  }
 
   let lastState = null;
   ctx.interaction.subscribe(s => {
@@ -138,8 +229,7 @@ export function createWorkbench(ctx) {
     els.root.dataset.world = s.world; els.root.dataset.tool = s.tool;
     if (s.joint) els.root.dataset.joint = s.joint; else delete els.root.dataset.joint;
     els.modeLabel.textContent = build ? ': building, press to run it' : ': running, press to freeze';
-    const hint = hintFor(s);
-    if (els.hint.textContent !== hint) els.hint.textContent = hint;
+    renderHint(s);
     for (const part of PARTS){
       const b = partButtons.get(part.kind), on = s.armed === part.kind;
       b.classList.toggle('active', on); b.setAttribute('aria-pressed', on ? 'true' : 'false');
@@ -150,6 +240,8 @@ export function createWorkbench(ctx) {
     els.placeBar.hidden = !s.armed;
     els.pbPlace.disabled = !(s.valid && (s.parked || s.device !== 'touch'));
     els.pbFit.disabled = !s.joint;
+    const fit = s.joint && s.fits > 1 && s.fitIndex != null ? `${(s.fitIndex % s.fits) + 1}/${s.fits}` : null;
+    if ((els.pbFit.dataset.fit || null) !== fit){ if (fit) els.pbFit.dataset.fit = fit; else delete els.pbFit.dataset.fit; }
     els.pbStand.hidden = s.stand == null;
     els.pbTurn.hidden = s.armed === 'doll';
     els.pbFit.hidden = s.armed === 'doll';
@@ -173,7 +265,15 @@ export function createWorkbench(ctx) {
     if (els.contextBar.hidden) shownAt = performance.now();
     els.contextBar.hidden = false;
     for (const [name, b] of Object.entries(ctxButtons)) b.hidden = !spec.buttons.includes(name);
-    if (spec.glueLabel) ctxButtons.glue.querySelector('.label').textContent = spec.glueLabel;
+    if (spec.glueLabel){                         // on = glued: the chip shows it, a press unglues
+      const on = spec.glueLabel === 'Unglue', label = on ? 'Glued' : 'Glue';
+      const l = ctxButtons.glue.querySelector('.label');
+      if (l.textContent !== label){
+        l.textContent = label;
+        ctxButtons.glue.setAttribute('aria-pressed', on ? 'true' : 'false');
+        ctxButtons.glue.title = on ? 'Glued: press to unglue (G)' : 'Glue on / off (G)';
+      }
+    }
     if (ctxButtons.cutok) ctxButtons.cutok.disabled = !spec.cutReady;
     ctxButtons.whole.setAttribute('aria-pressed', spec.whole ? 'true' : 'false');
   }
@@ -181,6 +281,7 @@ export function createWorkbench(ctx) {
     return r.width && r.height ? r : null; };
   const hits = (a, b) => a && b && a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
   let lastXY = '';
+  const lastTail = { dir:'', x:'' };
   function placeContext(anchor){
     if (els.contextBar.hidden || !anchor) return;
     const W = els.root.clientWidth || innerWidth, H = els.root.clientHeight || innerHeight;
@@ -211,17 +312,39 @@ export function createWorkbench(ctx) {
       if (best && !best.clash) break;
     }
     const xy = `${Math.round(best.x)},${Math.round(best.y)}`;
-    if (xy !== lastXY){ lastXY = xy; els.contextBar.style.transform = `translate(${xy.replace(',', 'px,')}px)`; }
+    if (xy !== lastXY){
+      lastXY = xy; els.contextBar.style.transform = `translate(${xy.replace(',', 'px,')}px)`;
+      // the card's paper tail points back at the part
+      const dir = best.y + h <= top ? 'down' : best.y >= bottom ? 'up' : 'none';
+      const tail = `${Math.round(Math.min(Math.max(ax - best.x, 16), w - 16))}px`;
+      if (dir !== lastTail.dir){ lastTail.dir = dir; els.contextBar.dataset.tail = dir; }
+      if (tail !== lastTail.x){ lastTail.x = tail; els.contextBar.style.setProperty('--tail', tail); }
+    }
   }
 
   function bind(next){ actions = next || {}; }
-  function setStatus(text){ els.status.textContent = text; }
+  // the status line: counts in bold and a lamp (amber frozen, rust running); written on change only
+  let statusText = null;
+  function setStatus(text){
+    if (lastState) renderHint(lastState);          // the table may have emptied
+    if (text === statusText) return;
+    statusText = text;
+    const frag = document.createDocumentFragment();
+    for (const part of text.split(/(\d+)/)){
+      if (!part) continue;
+      if (/^\d+$/.test(part)){ const b = document.createElement('b'); b.textContent = part; frag.appendChild(b); }
+      else frag.appendChild(document.createTextNode(part));
+    }
+    const led = document.createElement('span'); led.className = 'led'; led.setAttribute('aria-hidden', 'true');
+    frag.appendChild(led);
+    els.status.replaceChildren(frag);
+  }
   function setMuted(muted){
-    els.sound.textContent = muted ? '♩' : '♪';
+    if (els.soundIcon) els.soundIcon.setAttribute('href', muted ? '#i-sound-off' : '#i-sound');
     els.sound.setAttribute('aria-pressed', muted ? 'true' : 'false');
     els.sound.setAttribute('aria-label', muted ? 'Turn sound on' : 'Mute sound');
     els.sound.title = muted ? 'Sound is off' : 'Sound is on';
   }
   function hide(on){ els.root.hidden = !!on; }
-  return { bind, setStatus, setMuted, setHelp, hide, els, showContext, placeContext, state: () => lastState };
+  return { bind, setStatus, setMuted, setHelp, hide, els, showContext, placeContext, warnBlocked, state: () => lastState };
 }

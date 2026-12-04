@@ -53,7 +53,7 @@ export const COMMANDS = [
   { id:'photo', label:'Photo mode', hint:'hide the workbench and turn slowly; Shift+P saves a picture',
     bindings:{ mouse:'—', keyboard:'P · Shift+P' } },
   { id:'sound', label:'Sound', hint:'the workshop clatter',
-    bindings:{ mouse:'♪ button', touch:'♪ button', keyboard:'M' } },
+    bindings:{ mouse:'the Sound button', touch:'the Sound button', keyboard:'M' } },
 ];
 
 export function createInteraction(ctx) {
@@ -66,6 +66,9 @@ export function createInteraction(ctx) {
     parked: false,
     stand: null,
     free: false,                 // Alt held: placing without clicking onto dots
+    fitIndex: null,              // which of the `fits` ways it fits here is showing
+    fits: 0,
+    angle: null,                 // the joint's angle in degrees, while clicked onto a node
     selection: { ids: [], primary: null },
     gesture: 'idle',
     target: null,

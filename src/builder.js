@@ -908,7 +908,7 @@ export function createBuilder(ctx) {
   }
   function emit(){
     const s = state();
-    const key = `${s.armed}|${s.joint}|${s.valid}|${s.parked}|${s.stand}|${s.fitIndex}|${!!s.pose}|${s.moving}|${s.free}`;
+    const key = `${s.armed}|${s.joint}|${s.valid}|${s.parked}|${s.stand}|${s.fitIndex}|${!!s.pose}|${s.moving}|${s.free}|${s.angle}`;
     if (key === g.lastEmit) return;
     g.lastEmit = key;
     if (ctx.onBuilderChange) ctx.onBuilderChange(s);

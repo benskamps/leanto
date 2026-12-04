@@ -112,28 +112,19 @@ export function createMetrics(ctx) {
     return true;
   }
 
-  // ---------- the one-tap rating (unobtrusive, serif, matches the resume prompt) ----------
+  // ---------- the one-tap rating (unobtrusive, handwritten, matches the resume prompt) ----------
   function showFeelPrompt(){
     feelPrompted = true;
     const el = document.createElement('div');
-    el.style.cssText =
-      'position:fixed;left:50%;bottom:84px;transform:translateX(-50%);z-index:11;' +
-      'display:flex;align-items:center;gap:10px;' +
-      'font:12.5px ui-serif,Georgia,serif;font-style:italic;color:#3a2e22;' +
-      'background:rgba(247,240,229,.96);border:1px solid rgba(58,46,34,.18);' +
-      'border-radius:8px;padding:6px 12px;box-shadow:0 6px 20px rgba(38,23,10,.14);' +
-      'opacity:0;transition:opacity .5s;';
+    el.className = 'feel-prompt';            // styled in index.html: a kraft slip above the tray
+    el.style.opacity = '0';
     const label = document.createElement('span');
     label.textContent = 'did it feel like you meant it?';
     el.appendChild(label);
     const mkBtn = (glyph, val) => {
       const b = document.createElement('button');
-      b.textContent = glyph;
+      b.type = 'button'; b.textContent = glyph;
       b.setAttribute('aria-label', val === 'up' ? 'yes, it felt intentional' : 'no, it fought me');
-      b.style.cssText = 'font-size:15px;line-height:1;cursor:pointer;background:none;' +
-        'border:none;padding:2px 4px;border-radius:5px;filter:grayscale(.2);';
-      b.addEventListener('mouseenter', () => { b.style.background = 'rgba(58,46,34,.12)'; });
-      b.addEventListener('mouseleave', () => { b.style.background = 'none'; });
       b.addEventListener('click', () => { rate(val); dismiss(); });
       return b;
     };
@@ -145,7 +136,7 @@ export function createMetrics(ctx) {
       el.style.opacity = '0';
       setTimeout(() => el.remove(), 500);
     }
-    document.body.appendChild(el);
+    (document.getElementById('workbench') || document.body).appendChild(el);
     requestAnimationFrame(() => { el.style.opacity = '1'; });
     // it never nags: one appearance, and it fades on its own if ignored
     setTimeout(dismiss, 14000);

@@ -37,7 +37,7 @@ The **?** button shows the same list, generated from `src/interaction.js`.
 | **V** / **Shift+V** / **Fit** | the other ways it fits at that node: its middle, end or quarter; lap or butt; the other face |
 | **S** / **Stand** | away from joints: lying, standing (a broad face toward you), or leaning 30° |
 | **Click** (desktop) · **lift your finger, then ✓ Place** (phone) · **Enter** | place it. Warm ghost = it fits; grey-red = something is in the way. The part stays armed for the next one |
-| **Click / tap a placed part** | select it: **Move** (Enter; Shift or **Whole** carries its glued piece), **Turn** 15° (R), **Copy** (C), **Cut** (X), **Glue / Unglue** (G), **Delete** |
+| **Click / tap a placed part** | select it: **Move** (Enter; Shift or **Whole** carries its glued piece), **Turn** 15° (R), **Copy** (C), **Cut** (X), **Glue** (G; it reads **Glued** while on, and a second press unglues), **Delete** |
 | **Cut, then click along the stick** (phone: slide the mark, then **✂ Cut here**) | snip it in two; the guide snaps to ¼ ⅓ ½ ⅔ ¾ (a phone starts it at ½). Pieces get their own nodes |
 | **Right-drag** · **Middle-drag or Shift+right-drag** · **Scroll** | orbit · pan · zoom toward the pointer. Left-drag on the table also orbits while nothing is armed |
 | **Phone: one finger** | moves the ghost (it rides 64 px above your fingertip, on a thin tether), selects, or (on empty table, nothing armed) orbits. **Two fingers**: drag pans, pinch zooms, twist orbits (or turns the ghost); a parked ghost and its joint stay put |

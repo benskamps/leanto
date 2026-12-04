@@ -169,8 +169,10 @@ export async function boot() {
 
   // ---------- the builder hooks: arm / place / cancel ----------
   let lastCanvasPointer = null;              // where the pointer last was over the table
+  ctx.onPlaceBlocked = () => workbench.warnBlocked();
   ctx.onBuilderChange = (s) => {
     ctx.interaction.patch({ armed:s.armed, joint:s.joint, valid:s.valid, parked:s.parked, stand:s.stand, free:s.free,
+      fitIndex:s.fitIndex, fits:s.fits, angle:s.angle,
       tool: s.armed ? 'place' : cutRec ? 'cut' : 'hand' });
     refreshContext();
   };
