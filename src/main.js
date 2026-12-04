@@ -142,7 +142,7 @@ export async function boot() {
   }
   const bondsOf = rec => ctx.joints.filter(j => j.a === rec || j.b === rec);
   function contextSpec(){
-    if (cutRec) return { buttons:['done'] };
+    if (cutRec) return isTouchDevice() ? { buttons:['done', 'cutok'], cutReady: builder.cutReady() } : { buttons:['done'] };
     if (!selectedRec || !ctx.buildMode || builder.armed) return null;
     if (selectedRec.articulated) return { buttons:['delete'] };
     const bonded = bondsOf(selectedRec).length > 0;
@@ -155,21 +155,22 @@ export async function boot() {
   function contextAnchor(){
     const rec = cutRec || selectedRec;
     if (!rec) return null;
-    let x = 0, top = Infinity, bottom = -Infinity, n = 0;
+    let x = 0, top = Infinity, bottom = -Infinity, left = Infinity, right = -Infinity, n = 0;
     const pts = rec.len ? [-.5, 0, .5] : [0];
     for (const f of pts){
       _ca.set(1, 0, 0).applyQuaternion(rec.mesh.quaternion).multiplyScalar(f * (rec.len || 0)).add(rec.mesh.position);
       if (!builder.projectPx(_ca, _cs)) continue;
       x += _cs.x; n++; top = Math.min(top, _cs.y); bottom = Math.max(bottom, _cs.y);
+      left = Math.min(left, _cs.x); right = Math.max(right, _cs.x);
     }
     if (!n) return null;
-    return { x: x / n, top: top - 10, bottom: bottom + 10 };
+    return { x: x / n, top: top - 10, bottom: bottom + 10, left: left - 10, right: right + 10 };
   }
 
   // ---------- the builder hooks: arm / place / cancel ----------
   let lastCanvasPointer = null;              // where the pointer last was over the table
   ctx.onBuilderChange = (s) => {
-    ctx.interaction.patch({ armed:s.armed, joint:s.joint, valid:s.valid, parked:s.parked, stand:s.stand,
+    ctx.interaction.patch({ armed:s.armed, joint:s.joint, valid:s.valid, parked:s.parked, stand:s.stand, free:s.free,
       tool: s.armed ? 'place' : cutRec ? 'cut' : 'hand' });
     refreshContext();
   };
@@ -177,8 +178,19 @@ export async function boot() {
     const p = !isTouchDevice() && lastCanvasPointer ? lastCanvasPointer
       : { x: innerWidth / 2, y: innerHeight * 0.52 };
     const ok = builder.arm(kind, { ...opts, pointer: p });
-    if (ok && isTouchDevice()) builder.parked = true;     // the phone shows it parked mid-table
+    if (ok && isTouchDevice()) parkOnMat();
     return ok;
+  }
+  // the phone parks a fresh ghost free on the nearest clear patch of mat, between the
+  // hint and the placing bar, never clicked onto the starter pile
+  function parkOnMat(){
+    const r = id => { const el = document.getElementById(id); if (!el || el.hidden) return null;
+      const b = el.getBoundingClientRect(); return b.width ? b : null; };
+    const hint = r('context-hint'), bar = r('place-bar'), tray = r('tray');
+    const minY = (hint ? hint.bottom : 100) + 40;
+    const maxY = Math.min(bar ? bar.top : innerHeight, tray ? tray.top : innerHeight) - 30;
+    if (!builder.parkFree(innerWidth / 2, (minY + maxY) / 2, minY, Math.max(minY + 1, maxY)))
+      builder.parked = true;
   }
   function pickPart(kind){
     const part = partByKind(kind);
@@ -196,6 +208,15 @@ export async function boot() {
     return rec;
   }
   function cancelPlacing(){ if (builder.armed){ builder.disarm(); return true; } return false; }
+  // undo / redo while placing: a pending Move goes back, a fresh tray or Copy ghost stays armed
+  function historyStep(redo){
+    if (ctx.held) return;
+    if (builder.moving) cancelPlacing();
+    endCut();
+    if (redo) ctx.redo(); else ctx.undo();
+    builder.sceneChanged();
+    if (selectedRec && !isSelectable(selectedRec)) selectRec(null);
+  }
 
   // ---------- context actions ----------
   let cutRec = null;
@@ -207,6 +228,10 @@ export async function boot() {
     setOutline(rec);
     ctx.setSnipMode(true);
     ctx.interaction.patch({ tool:'cut' });
+    if (isTouchDevice()){                    // the phone starts the guide at the half mark
+      const mid = screenOf(rec.currPos);
+      if (mid) builder.cutHover(rec, mid[0], mid[1]);
+    }
     refreshContext();
     return true;
   }
@@ -217,7 +242,8 @@ export async function boot() {
     refreshContext();
   }
   function commitCut(x, y){
-    if (!cutRec || !builder.cutHover(cutRec, x, y)) { endCut(); return false; }
+    if (!cutRec) return false;
+    if (x == null ? !builder.cutReady() : !builder.cutHover(cutRec, x, y)) { endCut(); return false; }
     const before = new Set(sticks);
     const ok = builder.cutCommit();
     const pieces = sticks.filter(s => !before.has(s));
@@ -235,7 +261,10 @@ export async function boot() {
       ctx.pushUndoSnapshot(snap); refreshContext(); return 'off';
     }
     let n = 0;
-    for (const s of sticks) if (s !== rec && !s.cured && ctx.inContact(rec, s) && ctx.bondSticks(rec, s, null)) n++;
+    for (const s of sticks){                  // only parts that really touch (under 1.2 mm apart)
+      if (s === rec || s.cured || !ctx.inContact(rec, s)) continue;
+      if (builder.surfaceTouch(rec, s) && ctx.bondSticks(rec, s, null)) n++;   // the bead goes where glue.js puts it
+    }
     if (!n){ ctx.deny(); return false; }
     ctx.pushUndoSnapshot(snap); refreshContext(); return 'on';
   }
@@ -257,8 +286,9 @@ export async function boot() {
         selectRec(null);
         const ok = builder.copyOf(rec);
         if (ok){
-          const p = !isTouchDevice() && lastCanvasPointer ? lastCanvasPointer : { x: innerWidth / 2, y: innerHeight * 0.52 };
-          builder.setPointer(p.x, p.y); if (isTouchDevice()) builder.parked = true;
+          if (isTouchDevice()) parkOnMat();
+          else if (lastCanvasPointer) builder.setPointer(lastCanvasPointer.x, lastCanvasPointer.y);
+          else builder.setPointer(innerWidth / 2, innerHeight * 0.52);
         }
         return ok;
       }
@@ -267,6 +297,7 @@ export async function boot() {
       case 'whole': wholePiece = !wholePiece; refreshContext(); return wholePiece;
       case 'delete': { const ok = deleteSelected(); if (ok) ctx.clack(); else ctx.deny(); return ok; }
       case 'done': endCut(); return true;
+      case 'cutok': return commitCut();
     }
     return false;
   }
@@ -503,8 +534,42 @@ export async function boot() {
     controls.target.add(d); camera.position.add(d);
   }
   const touches = new Map();                 // pointerId -> { x, y, x0, y0 }
-  let touchMode = null;                      // 'ghost' | 'cut' | 'tap' | 'orbit' | 'grab' | 'two' | 'rest'
+  let touchMode = null;                      // 'ghost-wait' | 'ghost' | 'cut' | 'tap' | 'orbit' | 'grab' | 'two' | 'rest'
   let two = null;                            // { mid, dist, angle, twist }
+  // One finger on the table while a part is armed does not move the ghost at once: it
+  // waits for a real drag (6 px) or a held finger (90 ms). A second finger in that time,
+  // or later in the same gesture, puts the parked ghost (and its joint) back exactly, so
+  // a pinch or twist to look closer never loses the fit you just set.
+  // While dragging, the ghost and its dot search sit TOUCH_LIFT px above the fingertip
+  // (a thin tether shows the link), so the thumb never covers what it is placing.
+  const TOUCH_LIFT = 64;
+  let ghostSaved = null, ghostTimer = 0;
+  const tether = document.createElement('div');
+  tether.id = 'touch-tether'; tether.hidden = true; tether.setAttribute('aria-hidden', 'true');
+  tether.innerHTML = '<span class="tether-line"></span><span class="tether-dot"></span>';
+  workbenchEl.appendChild(tether);
+  const tetherLine = tether.firstChild, tetherDot = tether.lastChild;
+  function liftedPoint(x, y){ return { x, y: Math.max(8, y - TOUCH_LIFT) }; }
+  function showTether(x, y){
+    const p = liftedPoint(x, y), len = y - p.y;
+    tether.hidden = false;
+    tetherLine.style.transform = `translate(${x - 1}px,${p.y}px)`; tetherLine.style.height = `${Math.max(0, len - 10)}px`;
+    tetherDot.style.transform = `translate(${p.x - 6}px,${p.y - 6}px)`;
+  }
+  function hideTether(){ tether.hidden = true; }
+  function ghostFollow(x, y){ const p = liftedPoint(x, y); builder.setPointer(p.x, p.y); showTether(x, y); }
+  function startGhostDrag(){
+    clearTimeout(ghostTimer);
+    if (touchMode !== 'ghost-wait' || touches.size !== 1 || !builder.armed) return;
+    const t = [...touches.values()][0];
+    touchMode = 'ghost'; builder.dragging = true; builder.parked = false;
+    ghostFollow(t.x, t.y);
+  }
+  function restoreGhost(){
+    clearTimeout(ghostTimer);
+    if (ghostSaved) builder.restoreAim(ghostSaved);
+    builder.dragging = false; builder.parked = true; hideTether();
+  }
   const pair = () => { const [a, b] = [...touches.values()];
     return { mid:{ x:(a.x + b.x) / 2, y:(a.y + b.y) / 2 }, dist:Math.hypot(b.x - a.x, b.y - a.y),
              angle:Math.atan2(b.y - a.y, b.x - a.x) }; };
@@ -517,8 +582,11 @@ export async function boot() {
     if (ctx.camCancel) ctx.camCancel();
     if (touches.size === 1){
       const x = e.clientX, y = e.clientY;
-      if (builder.armed){ touchMode = 'ghost'; builder.dragging = true; builder.parked = false; builder.setPointer(x, y); }
-      else if (cutRec){ touchMode = 'cut'; builder.cutHover(cutRec, x, y); }
+      if (builder.armed){
+        touchMode = 'ghost-wait'; ghostSaved = builder.aimState();
+        clearTimeout(ghostTimer); ghostTimer = setTimeout(startGhostDrag, 90);
+      }
+      else if (cutRec){ touchMode = 'cut'; builder.cutHover(cutRec, x, y); refreshContext(); }
       else if (!ctx.buildMode){
         const picked = pickStick(x, y);
         if (picked){
@@ -531,8 +599,7 @@ export async function boot() {
     }
     if (touches.size === 2){
       if (touchMode === 'grab' || ctx.held){ touchMode = 'grab'; return; }   // a held part keeps its finger
-      if (touchMode === 'ghost'){ builder.dragging = false; builder.parked = true; }
-      if (touchMode === 'cut') builder.cutClear();
+      if (touchMode === 'ghost' || touchMode === 'ghost-wait') restoreGhost();
       touchMode = 'two'; two = { ...pair(), twist:0 };
     }
   }
@@ -541,8 +608,9 @@ export async function boot() {
     if (!t) return;
     const px = t.x, py = t.y;
     t.x = e.clientX; t.y = e.clientY;
-    if (touchMode === 'ghost') builder.setPointer(t.x, t.y);
-    else if (touchMode === 'cut' && cutRec) builder.cutHover(cutRec, t.x, t.y);
+    if (touchMode === 'ghost-wait' && Math.hypot(t.x - t.x0, t.y - t.y0) > 6) startGhostDrag();
+    else if (touchMode === 'ghost') ghostFollow(t.x, t.y);
+    else if (touchMode === 'cut' && cutRec){ builder.cutHover(cutRec, t.x, t.y); refreshContext(); }
     else if (touchMode === 'tap' && Math.hypot(t.x - t.x0, t.y - t.y0) > 8) touchMode = 'orbit';
     else if (touchMode === 'orbit'){
       const h = canvas.clientHeight || innerHeight;
@@ -569,8 +637,18 @@ export async function boot() {
     try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
     if (touches.size) { if (touchMode === 'two') touchMode = 'rest'; return; }
     const mode = touchMode; touchMode = null; two = null;
-    if (mode === 'ghost'){ builder.dragging = false; builder.parked = true; return; }
-    if (mode === 'cut' && !cancelled){ commitCut(t.x, t.y); return; }
+    clearTimeout(ghostTimer); hideTether();
+    if (mode === 'ghost-wait' && !cancelled && builder.armed){   // a quick tap moves it there
+      const p = liftedPoint(t.x, t.y); builder.setPointer(p.x, p.y);
+    }
+    if (mode === 'ghost' || mode === 'ghost-wait'){
+      if (cancelled) builder.restoreAim(ghostSaved);
+      builder.dragging = false; builder.parked = true; ghostSaved = null; return;
+    }
+    if (mode === 'cut'){                     // the guide stays where the finger lifts: ✓ Cut cuts
+      if (!cancelled && cutRec) builder.cutHover(cutRec, t.x, t.y);
+      refreshContext(); return;
+    }
     if (mode === 'tap' && !cancelled){
       if (builder.armed) return;
       const picked = pickStick(t.x, t.y);
@@ -583,10 +661,16 @@ export async function boot() {
   canvas.addEventListener('pointerdown', (e) => {
     const dev = e.pointerType === 'touch' ? 'touch' : 'mouse';
     if (ctx.interaction.state.device !== dev) ctx.interaction.patch({ device: dev });
+    // a tray or bar button clicked a moment ago must not keep the keyboard: Enter and
+    // Space belong to the table again
+    const focused = document.activeElement;
+    if (focused && focused !== document.body && focused.closest && focused.closest('#workbench')) focused.blur();
     if (e.pointerType === 'touch') { onTouchDown(e); return; }
     setNdc(e);
     lastCanvasPointer = { x:e.clientX, y:e.clientY };
-    mouseDown = { button:e.button, x:e.clientX, y:e.clientY, pointerId:e.pointerId, swallowed:false, shift:e.shiftKey };
+    builder.setNoSnap(e.altKey);
+    mouseDown = { button:e.button, x:e.clientX, y:e.clientY, pointerId:e.pointerId, swallowed:false, shift:e.shiftKey,
+                  t:performance.now() };
     if (e.button !== 0) return;               // right / middle: the camera's (OrbitControls)
     const capture = () => { mouseDown.swallowed = true; swallow(e);
       try { canvas.setPointerCapture(e.pointerId); } catch (_) {} };
@@ -609,6 +693,7 @@ export async function boot() {
     const overCanvas = e.target === canvas;
     if (e.pointerType !== 'touch' && overCanvas && !(mouseDown && mouseDown.button !== 0)){
       lastCanvasPointer = { x:e.clientX, y:e.clientY };
+      builder.setNoSnap(e.altKey);
       if (builder.armed) builder.setPointer(e.clientX, e.clientY);
       else if (cutRec) builder.cutHover(cutRec, e.clientX, e.clientY);
     }
@@ -653,7 +738,8 @@ export async function boot() {
         const picked = pickStick(e.clientX, e.clientY);
         selectRec(picked ? picked.rec : null);
       }
-    } else if (md.button === 2 && !moved){    // a right click (no drag) puts the part down
+    } else if (md.button === 2 && Math.hypot(e.clientX - md.x, e.clientY - md.y) < 3 &&
+               performance.now() - md.t < 250){   // a quick right click (no orbit nudge) puts the part down
       if (builder.armed) cancelPlacing();
       else if (cutRec) endCut();
       else if (selectedRec) selectRec(null);
@@ -727,6 +813,7 @@ export async function boot() {
   window.addEventListener('keydown', (e) => {
     window.__leanto.lastKey = e.key;
     keys[e.key.toLowerCase()] = true;
+    if (e.key === 'Alt'){ e.preventDefault(); builder.setNoSnap(true); return; }
     if (typing(e)) return;                   // the daylight slider owns its keys
     const k = e.key.toLowerCase(), plain = !e.ctrlKey && !e.metaKey && !e.altKey;
     if (e.key === 'Escape'){
@@ -746,6 +833,7 @@ export async function boot() {
       if (k === 'r' || k === 'e'){ e.preventDefault(); builder.turn(e.shiftKey ? -1 : 1); return; }
       if (k === 'q'){ e.preventDefault(); builder.turn(-1); return; }
       if (k === 'v'){ e.preventDefault(); builder.fit(e.shiftKey ? -1 : 1); return; }
+      if (k === 't'){ e.preventDefault(); builder.flip(); return; }
       if (k === 's'){ e.preventDefault(); builder.stand(); return; }
     }
     if (plain && !e.repeat && selectedRec && ctx.buildMode && !builder.armed && !cutRec){
@@ -776,11 +864,11 @@ export async function boot() {
     if (k === 'k' && !e.repeat && plain) pickPart('doll');
     if (k === 'z' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
-      if (!ctx.held) { cancelPlacing(); endCut(); if (e.shiftKey) ctx.redo(); else ctx.undo(); }
+      historyStep(e.shiftKey);
     }
     if (k === 'y' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
-      if (!ctx.held) { cancelPlacing(); endCut(); ctx.redo(); }
+      historyStep(true);
     }
     if (k === 's' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); ctx.downloadScene(); return; }
     if (k === 'o' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); ctx.openScenePicker(); return; }
@@ -817,15 +905,19 @@ export async function boot() {
     }
   });
   let sweepArmedUntil = 0;
-  window.addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
+  window.addEventListener('keyup', (e) => {
+    keys[e.key.toLowerCase()] = false;
+    if (e.key === 'Alt'){ e.preventDefault(); builder.setNoSnap(false); }
+  });
+  window.addEventListener('blur', () => builder.setNoSnap(false));
 
   workbench.bind({
     toggleMode(){
       if (ctx.held) release();
       ctx.setBuildMode(!ctx.buildMode);
     },
-    undo(){ cancelPlacing(); endCut(); ctx.undo(); },
-    redo(){ cancelPlacing(); endCut(); ctx.redo(); },
+    undo(){ historyStep(false); },
+    redo(){ historyStep(true); },
     toggleSound(){ toggleAudio(); },
     view(){ ctx.camCycle(); },
     pickPart,
@@ -1051,8 +1143,8 @@ export async function boot() {
     },
     setMode(build){ if (ctx.held) release(); ctx.setBuildMode(!!build); },
     sweep(){ cancelPlacing(); endCut(); selectRec(null); ctx.sweep(); },
-    undo(){ cancelPlacing(); endCut(); ctx.undo(); return ctx.historyDepth(); },
-    redo(){ cancelPlacing(); endCut(); ctx.redo(); return ctx.historyDepth(); },
+    undo(){ historyStep(false); return ctx.historyDepth(); },
+    redo(){ historyStep(true); return ctx.historyDepth(); },
     history(){ return ctx.historyDepth(); },
     select(id){
       const rec = byId(id) || ragdollParts.find(part => part.id === id);
