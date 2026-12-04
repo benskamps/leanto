@@ -47,9 +47,15 @@ export function createWorkbench(ctx) {
   els.pbCancel.addEventListener('click', run('cancel'));
   for (const b of els.contextBar.querySelectorAll('[data-act]'))
     b.addEventListener('click', e => run('context')(b.dataset.act, e));
-  // keep the canvas from treating bar taps as table taps
-  for (const el of [els.tray, els.placeBar, els.contextBar])
+  // keep the canvas from treating bar taps as table taps; a pointer click leaves no
+  // keyboard focus behind (Enter and Space then still place and pick on the table)
+  for (const el of [els.tray, els.placeBar, els.contextBar]){
     el.addEventListener('pointerdown', e => e.stopPropagation());
+    el.addEventListener('click', e => {
+      const b = e.target.closest && e.target.closest('button');
+      if (b && e.detail > 0) b.blur();
+    });
+  }
 
   function setHelp(on){
     els.help.hidden = !on; els.helpOpen.setAttribute('aria-expanded', on ? 'true' : 'false');
@@ -64,18 +70,35 @@ export function createWorkbench(ctx) {
   });
 
   // the help sheet is generated from the command registry, for this device
+  // touch: one column of touch bindings (rows with none are left out); mouse: the mouse
+  // binding and the keyboard binding side by side
   function renderHelp(device){
     els.helpList.textContent = '';
+    const touch = device === 'touch';
+    els.helpList.dataset.cols = touch ? '1' : '2';
+    if (!touch){
+      const head = document.createElement('li'); head.className = 'help-cols';
+      const l = document.createElement('div'), m = document.createElement('kbd'), k = document.createElement('kbd');
+      m.textContent = 'mouse'; k.textContent = 'keyboard';
+      head.append(l, m, k); els.helpList.appendChild(head);
+    }
     for (const command of ctx.interaction.commands) {
-      const binding = command.bindings[device] || command.bindings.mouse;
+      const b = command.bindings;
+      if (touch && !b.touch) continue;
       const row = document.createElement('li');
       const name = document.createElement('span'); name.textContent = command.label;
       const what = document.createElement('small'); what.textContent = command.hint;
-      const key = document.createElement('kbd'); key.textContent = binding;
       const left = document.createElement('div'); left.append(name, what);
-      row.append(left, key);
+      row.append(left);
+      for (const text of touch ? [b.touch] : [b.mouse || '—', b.keyboard || '—']){
+        const key = document.createElement('kbd'); key.textContent = text; row.append(key);
+      }
       els.helpList.appendChild(row);
     }
+    const intro = document.getElementById('help-intro');
+    if (intro) intro.textContent = touch
+      ? 'Pick a part from the tray and drag it on the table; it rides just above your finger. Near another stick it clicks onto a joint (lap, butt or apex) in 15° steps. Lift your finger, then ✓ Place. Joints are glue, and RUN tests them. Tap a placed part to move, turn, copy, cut, glue or delete it.'
+      : 'Pick a part from the tray. Near another stick it clicks onto a joint (lap, butt or apex) in 15° steps; click to place it (hold Alt to place it freely). Joints are glue, and RUN tests them. Click a placed part to move, turn, copy, cut, glue or delete it.';
   }
   let helpDevice = null;
 
@@ -94,7 +117,8 @@ export function createWorkbench(ctx) {
         const name = { lap:'Lap joint', butt:'Butt joint', apex:'Apex joint' }[s.joint] || 'Joint';
         return s.device === 'touch' ? `${name}. Turn or Fit, then ✓ Place.` : `${name}. Click to place · R turns · V fits.`;
       }
-      if (!s.valid && s.parked) return 'Something is in the way here.';
+      if (!s.valid && s.parked) return 'Something is in the way here. Drag it somewhere clear.';
+      if (s.free) return 'Placing freely (Alt): it will not click onto dots.';
       if (s.armed === 'doll') return `${cap(tap)} where the doll stands.`;
       return s.device === 'touch' ? 'Drag it near a dot to click it on, or set it on the mat.'
         : 'Bring it near a dot to click it on, or set it on the mat. S stands it up.';
@@ -102,7 +126,7 @@ export function createWorkbench(ctx) {
     if (typeof s.selection.primary === 'string' && s.selection.primary.startsWith('doll-'))
       return 'Delete it, or press Run and throw it.';
     if (s.selection.primary != null) return 'Move, turn, copy, cut, glue or delete it.';
-    return fresh ? 'Pick a stick from the tray, then tap where it goes.'
+    return fresh ? `Pick a stick from the tray, then ${tap} where it goes.`
       : `Pick a part, or ${tap} one to edit it.`;
   }
   const cap = w => w[0].toUpperCase() + w.slice(1);
@@ -129,18 +153,28 @@ export function createWorkbench(ctx) {
     els.pbStand.hidden = s.stand == null;
     els.pbTurn.hidden = s.armed === 'doll';
     els.pbFit.hidden = s.armed === 'doll';
-    if (s.stand) els.pbStand.querySelector('.label').textContent =
-      { lay:'Lying', stand:'Standing', lean:'Leaning' }[s.stand] || 'Stand';
+    // the button names what a tap will do next
+    if (s.stand){
+      els.pbStand.querySelector('.label').textContent = { lay:'Stand up', stand:'Lean', lean:'Lay flat' }[s.stand] || 'Stand';
+      els.pbStand.title = { lay:'Now lying: stand it up (S)', stand:'Now standing: lean it 30° (S)', lean:'Now leaning: lay it flat (S)' }[s.stand] || 'Stand (S)';
+    }
     if (helpDevice !== s.device){ helpDevice = s.device; renderHelp(s.device); }
   });
 
   // ---------- the context bar: near the part, clamped on screen, clear of the chrome ----------
   const ctxButtons = Object.fromEntries([...els.contextBar.querySelectorAll('[data-act]')].map(b => [b.dataset.act, b]));
+  // the tap that selected a part must not also press the button that appears under it
+  let shownAt = 0;
+  els.contextBar.addEventListener('click', e => {
+    if (performance.now() - shownAt < 300){ e.preventDefault(); e.stopImmediatePropagation(); }
+  }, true);
   function showContext(spec){
     if (!spec){ els.contextBar.hidden = true; return; }
+    if (els.contextBar.hidden) shownAt = performance.now();
     els.contextBar.hidden = false;
     for (const [name, b] of Object.entries(ctxButtons)) b.hidden = !spec.buttons.includes(name);
     if (spec.glueLabel) ctxButtons.glue.querySelector('.label').textContent = spec.glueLabel;
+    if (ctxButtons.cutok) ctxButtons.cutok.disabled = !spec.cutReady;
     ctxButtons.whole.setAttribute('aria-pressed', spec.whole ? 'true' : 'false');
   }
   const rectOf = el => { if (!el || el.hidden) return null; const r = el.getBoundingClientRect();
@@ -158,10 +192,14 @@ export function createWorkbench(ctx) {
       rel(rectOf(document.querySelector('.brand')))].filter(Boolean);
     const safeTop = Math.max(8, ...tops.map(r => r.bottom + 8));
     const safeBottom = (tray ? tray.top : H) - 8;
-    const avoid = [tray, hint, dial, ...tops].filter(Boolean);
     const ax = anchor.x - base.left, top = anchor.top - base.top, bottom = anchor.bottom - base.top;
+    const part = anchor.left != null ? { left:anchor.left - base.left, right:anchor.right - base.left, top, bottom } : null;
+    const avoid = [tray, hint, dial, part, ...tops].filter(Boolean);    // never over the part itself
     let best = null;
-    for (const y0 of [top - h - 16, bottom + 16, (safeTop + safeBottom - h) / 2]){
+    // a phone docks it just above the tray, so it never covers the rest of the build
+    const ys = ctx.interaction.state.device === 'touch' ? [safeBottom - h, top - h - 16, bottom + 16]
+      : [top - h - 16, bottom + 16, (safeTop + safeBottom - h) / 2];
+    for (const y0 of ys){
       const y = Math.min(Math.max(y0, safeTop), Math.max(safeTop, safeBottom - h));
       for (const x0 of [ax - w / 2, dial ? dial.left - 8 - w : ax - w / 2, 8]){
         const x = Math.min(Math.max(x0, 8), W - w - 8);
