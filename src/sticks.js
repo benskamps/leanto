@@ -220,6 +220,7 @@ export function createSticks(ctx) {
   ctx.stickMeshes = stickMeshes;
   ctx.spawnStick = spawnStick;
   ctx.makeStickBody = makeStickBody;
+  ctx.stickGeometry = makeStickGeometry;     // the builder's ghost shares the cached geometry
   ctx.removeStick = removeStick;
   ctx.sweep = sweep;
   ctx.setBuildMode = setBuildMode;

@@ -1,0 +1,779 @@
+// builder.js — click-together joints: the armed part's ghost, attach-node snapping,
+// joint solving, clearance, placement, and the Cut guide.
+//
+// The ghost has NO physics body and never sets ctx.held, so frozen BUILD stays frozen
+// while you aim. Parts and joint kinds come from the registry in parts.js; this file
+// only knows the two pose solvers the rules name ('mate' and 'hinge') and the shared
+// craft rules: joints are glue, placements are one undo step, and every placed piece
+// gets a hair of handmade jitter after the snap.
+
+import * as THREE from './vendor/three/three.module.min.js';
+import { JOINTS, STEP_DEG, partByKind, partOfRec } from './parts.js';
+
+const DEG = Math.PI / 180;
+const CUT_FRACTIONS = [1/4, 1/3, 1/2, 2/3, 3/4];
+
+export function createBuilder(ctx) {
+  const { camera, scene, RAPIER } = ctx;
+  const isTouch = () => ctx.interaction.state.device === 'touch';
+  const snapPx = () => isTouch() ? 28 : 18;
+
+  // ---------- small vector helpers ----------
+  const V = (a) => new THREE.Vector3(a[0], a[1], a[2]);
+  const _tmp = new THREE.Vector3(), _tmp2 = new THREE.Vector3();
+  function projectPx(v, out){
+    _tmp.copy(v).project(camera);
+    if (_tmp.z > 1) return false;
+    out.x = (_tmp.x * 0.5 + 0.5) * innerWidth;
+    out.y = (-_tmp.y * 0.5 + 0.5) * innerHeight;
+    return true;
+  }
+  const toCamera = (p) => _tmp2.copy(camera.position).sub(p).normalize();
+
+  // ---------- nodes in the world ----------
+  const localCache = new Map();               // 'stick:len' -> local nodes (cut pieces get their own)
+  function localNodes(part, tpl){
+    const key = `${part.kind}:${Math.round((tpl.len || 0) * 1e6)}`;
+    let n = localCache.get(key);
+    if (!n){
+      n = part.nodes(ctx, tpl).map(d => ({ ...d, p: V(d.pos), n: V(d.normal), u: V(d.up) }));
+      localCache.set(key, n);
+      if (localCache.size > 400) localCache.delete(localCache.keys().next().value);
+    }
+    return n;
+  }
+  function worldNodes(rec){
+    const part = partOfRec(rec);
+    if (!part || rec.cured) return [];
+    return localNodes(part, rec).map((d, index) => ({
+      index, kind: d.kind, t: d.t, face: d.face, end: d.end,
+      pos: d.p.clone().applyQuaternion(rec.currQuat).add(rec.currPos),
+      normal: d.n.clone().applyQuaternion(rec.currQuat),
+      up: d.u.clone().applyQuaternion(rec.currQuat),
+    }));
+  }
+
+  // ---------- ghost visuals ----------
+  const matOk = new THREE.MeshStandardMaterial({ color: 0xffb04a, emissive: 0x7a3c06, roughness: .55,
+    transparent: true, opacity: .66, depthWrite: false });
+  const matBad = new THREE.MeshStandardMaterial({ color: 0x9c8686, emissive: 0x3a0d0d, roughness: .8,
+    transparent: true, opacity: .42, depthWrite: false });
+  const ghostRoot = new THREE.Group(); ghostRoot.visible = false; scene.add(ghostRoot);
+  const ghostMeshes = [];
+
+  function ringTexture(){
+    const c = document.createElement('canvas'); c.width = c.height = 96;
+    const g = c.getContext('2d');
+    g.beginPath(); g.arc(48, 48, 36, 0, Math.PI * 2);
+    g.lineWidth = 9; g.strokeStyle = 'rgba(58,36,14,.55)'; g.stroke();
+    g.lineWidth = 5; g.strokeStyle = '#ffd890'; g.stroke();
+    const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+  }
+  function dotTexture(){
+    const c = document.createElement('canvas'); c.width = c.height = 32;
+    const g = c.getContext('2d');
+    g.beginPath(); g.arc(16, 16, 11, 0, Math.PI * 2);
+    g.fillStyle = '#fff'; g.fill(); g.lineWidth = 4; g.strokeStyle = 'rgba(40,24,10,.75)'; g.stroke();
+    const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+  }
+  const ring = new THREE.Sprite(new THREE.SpriteMaterial({ map: ringTexture(), transparent: true,
+    depthTest: false, depthWrite: false, sizeAttenuation: false }));
+  ring.renderOrder = 30; ring.visible = false; scene.add(ring);
+  let ringPulse = 0;
+
+  const MAX_DOTS = 96;
+  const dotGeo = new THREE.BufferGeometry();
+  dotGeo.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(MAX_DOTS * 3), 3));
+  dotGeo.setAttribute('color', new THREE.Float32BufferAttribute(new Float32Array(MAX_DOTS * 3), 3));
+  const dots = new THREE.Points(dotGeo, new THREE.PointsMaterial({ size: 10, sizeAttenuation: false,
+    map: dotTexture(), vertexColors: true, transparent: true, depthTest: false, depthWrite: false, alphaTest: .2 }));
+  dots.renderOrder = 29; dots.frustumCulled = false; dots.visible = false; scene.add(dots);
+  const DOT_IDLE = new THREE.Color(0xf6e3bf), DOT_HOT = new THREE.Color(0xffb347), DOT_CUT = new THREE.Color(0xf7d27a);
+
+  // ---------- state ----------
+  const g = {
+    part: null, tpl: null,
+    members: null,               // [{ tpl, relPos, relQuat }] — index 0 is the primary (identity)
+    innerBonds: [],              // whole-piece move: [{ ai, bi, bead:[x,y,z] in primary frame }]
+    move: null,                  // { snap } while carrying an existing part (Cancel restores it)
+    reuse: false,                // Move: placing puts it down and disarms; tray/Copy keep it armed
+    pose: { pos: new THREE.Vector3(), quat: new THREE.Quaternion() },
+    shown: { pos: new THREE.Vector3(), quat: new THREE.Quaternion() },
+    hasPose: false, valid: false, grounded: false,
+    pointer: { x: 0, y: 0, has: false },
+    dragging: false, parked: false,
+    poseMode: 'lay', freeTurn: 0, jointTurn: 0,
+    snap: null,                  // { rec, index, cands, fitIndex, key, point, normal, cand }
+    dirty: true,
+    lastEmit: '',
+  };
+
+  // ---------- pose solvers ----------
+  const _mT = new THREE.Matrix4(), _mG = new THREE.Matrix4();
+  const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3();
+  const _q = new THREE.Quaternion();
+  // mate: the ghost node sits on the target node, normals opposed; `deg` turns the ghost
+  // about the target normal, measured from the target node's up.
+  function solveMate(tn, gn, deg){
+    const n = tn.normal, u = _a.copy(tn.up).applyAxisAngle(n, deg * DEG);
+    const t3 = _b.crossVectors(n, u);
+    _mT.makeBasis(n, u, t3);
+    const gx = _c.copy(gn.n).negate();
+    const g3 = new THREE.Vector3().crossVectors(gx, gn.u);
+    _mG.makeBasis(gx, gn.u, g3).transpose();
+    const quat = new THREE.Quaternion().setFromRotationMatrix(_mT.multiply(_mG)).normalize();
+    const pos = tn.pos.clone().sub(gn.p.clone().applyQuaternion(quat));
+    return { pos, quat };
+  }
+  // hinge: two end nodes share a point; the ghost leaves it at `deg` from the target's
+  // own direction, in the plane that carries its far end lowest (plane turns it about
+  // the target's axis in 90° fits).
+  function solveHinge(tn, gn, deg, plane){
+    const a = tn.normal.clone().negate();                     // into the target, from the joint
+    const w = new THREE.Vector3(0, -1, 0).addScaledVector(a, a.y);   // -Y without its a-component
+    if (w.lengthSq() < 1e-6) w.set(1, 0, 0).addScaledVector(a, -a.x);
+    w.normalize().applyAxisAngle(a, plane * 90 * DEG);
+    const d = a.clone().multiplyScalar(Math.cos(deg * DEG)).addScaledVector(w, Math.sin(deg * DEG)).normalize();
+    const k = new THREE.Vector3().crossVectors(a, w).normalize();
+    const y = new THREE.Vector3().crossVectors(k, d);
+    _mT.makeBasis(d, y, k);
+    const gx = gn.n.clone().negate();                         // from the ghost's end node into the ghost
+    const g3 = new THREE.Vector3().crossVectors(gx, gn.u);
+    _mG.makeBasis(gx, gn.u, g3).transpose();
+    const quat = new THREE.Quaternion().setFromRotationMatrix(_mT.multiply(_mG)).normalize();
+    const pos = tn.pos.clone().sub(gn.p.clone().applyQuaternion(quat));
+    return { pos, quat };
+  }
+
+  // ---------- clearance: shrunk boxes, so face-to-face contact is not a collision ----------
+  const CLEAR = 0.00035;
+  const shapeCache = new Map();
+  function shrunkCuboid(he){
+    const key = he.map(v => Math.round(v * 1e5)).join(':');
+    let s = shapeCache.get(key);
+    if (!s){ s = new RAPIER.Cuboid(...he.map(v => Math.max(0.0002, v - CLEAR))); shapeCache.set(key, s); }
+    return s;
+  }
+  function memberHE(m){ return g.part.halfExtents(ctx, m.tpl); }
+  const _mp = new THREE.Vector3(), _mq = new THREE.Quaternion();
+  function eachMember(pose, fn){
+    for (const m of g.members){
+      _mp.copy(m.relPos).applyQuaternion(pose.quat).add(pose.pos);
+      _mq.copy(pose.quat).multiply(m.relQuat);
+      fn(m, _mp, _mq);
+    }
+  }
+  function lowest(pose){
+    let low = Infinity;
+    eachMember(pose, (m, p, q) => {
+      const he = memberHE(m);
+      low = Math.min(low, p.y - ctx.supportExtent(q, he[0], he[1], he[2]));
+    });
+    return low;
+  }
+  function isClear(pose, exclude){
+    let hit = false;
+    const skip = exclude && exclude.body ? exclude.body.handle : -1;
+    const pred = (col) => { const p = col.parent(); return !(p && p.handle === skip); };
+    eachMember(pose, (m, p, q) => {
+      if (hit) return;
+      ctx.world.intersectionsWithShape({ x: p.x, y: p.y, z: p.z }, { x: q.x, y: q.y, z: q.z, w: q.w },
+        shrunkCuboid(memberHE(m)), () => { hit = true; return false; },
+        undefined, undefined, undefined, undefined, pred);
+    });
+    return !hit;
+  }
+  const isGrounded = (low) => low > -0.0006 && low < 0.0012;
+
+  // ---------- candidates at a hovered spot ----------
+  function candPose(c){
+    const rule = c.rule;
+    if (rule.solve === 'hinge'){
+      let deg = THREE.MathUtils.clamp(rule.defaultDeg + g.jointTurn * STEP_DEG, rule.minDeg, rule.maxDeg);
+      let pose = solveHinge(c.tn, c.gn, deg, c.plane);
+      // feet find the floor: within a few degrees of the step, the free end settles onto
+      // the mat instead of floating above it or digging in (lengths vary by hand)
+      const f = (a) => lowest(solveHinge(c.tn, c.gn, a, c.plane)) - 0.0002;
+      let lo = deg - 8, hi = deg + 8, flo = f(lo), fhi = f(hi);
+      if (Math.abs(f(deg)) < 0.014 && flo * fhi <= 0){
+        for (let i = 0; i < 26; i++){
+          const mid = (lo + hi) / 2, fm = f(mid);
+          if (fm * flo <= 0){ hi = mid; } else { lo = mid; flo = fm; }
+        }
+        deg = (lo + hi) / 2;
+        pose = solveHinge(c.tn, c.gn, deg, c.plane);
+      }
+      pose.deg = deg;
+      return pose;
+    }
+    const deg = rule.defaultDeg + g.jointTurn * STEP_DEG;
+    const pose = solveMate(c.tn, c.gn, deg);
+    pose.deg = deg;
+    return pose;
+  }
+  function buildCands(rec, index){
+    const tnodes = worldNodes(rec);
+    const hovered = tnodes[index];
+    const spot = [hovered];
+    if (hovered.kind === 'face'){                       // the same spot on the other broad face
+      const twin = tnodes.find(n => n.kind === 'face' && n.t === hovered.t && n.face === -hovered.face);
+      if (twin) spot.push(twin);
+    }
+    const gnodes = localNodes(g.part, g.members[0].tpl);
+    const cands = [];
+    for (const tn of spot){
+      for (const rule of JOINTS){
+        if (rule.target !== tn.kind) continue;
+        for (const gn of gnodes){
+          if (gn.kind !== rule.ghost || gn.fit == null) continue;
+          const planes = rule.solve === 'hinge' ? [0, 1, -1] : [0];
+          for (const plane of planes) cands.push({ rec, tn, gn, gi: gnodes.indexOf(gn), rule, plane });
+        }
+      }
+    }
+    const saveTurn = g.jointTurn; g.jointTurn = 0;
+    const camDir = toCamera(hovered.pos).clone();
+    for (const c of cands){
+      const pose = candPose(c), low = lowest(pose);
+      c.valid = isClear(pose, rec); c.grounded = isGrounded(low);
+      c.score = (c.valid ? 100 : 0) + (c.grounded ? 20 : 0) + (low > -0.0006 ? 5 : 0) + c.rule.prefer
+        + (c.rule.type === 'butt' && c.tn.normal.y < -0.5 ? 8 : 0)
+        + (c.tn.normal.dot(camDir) > 0.05 ? 3 : 0)
+        - c.gn.fit * 0.5 - Math.abs(c.plane) * 0.75;
+    }
+    g.jointTurn = saveTurn;
+    cands.sort((a, b) => b.score - a.score);
+    return cands;
+  }
+
+  // ---------- which node is the pointer on? ----------
+  const _sp = { x: 0, y: 0 }, _sc = { x: 0, y: 0 };
+  function sticksNear(px, py, slack){
+    const out = [];
+    for (const s of ctx.sticks){
+      if (s.cured || !projectPx(s.currPos, _sc)) continue;
+      _a.set(1, 0, 0).applyQuaternion(s.currQuat).multiplyScalar(s.len / 2).add(s.currPos);
+      if (!projectPx(_a, _sp)) continue;
+      const halfPx = Math.hypot(_sp.x - _sc.x, _sp.y - _sc.y);
+      const d = Math.hypot(px - _sc.x, py - _sc.y);
+      if (d < halfPx + slack) out.push({ rec: s, d: Math.max(0, d - halfPx) });
+    }
+    out.sort((a, b) => a.d - b.d);
+    return out;
+  }
+  function nearestNode(px, py){
+    let best = null;
+    const R = snapPx();
+    for (const { rec } of sticksNear(px, py, R + 4)){
+      const ns = worldNodes(rec);
+      for (const n of ns){
+        if (!projectPx(n.pos, _sp)) continue;
+        const d = Math.hypot(px - _sp.x, py - _sp.y);
+        if (d > R) continue;
+        // the two faces of one spot project ~1 px apart: prefer the face toward you
+        const facing = n.kind === 'face' ? n.normal.dot(toCamera(n.pos)) : 0;
+        const score = d - facing * 2;
+        if (!best || score < best.score) best = { rec, index: n.index, node: n, d, score };
+      }
+    }
+    return best;
+  }
+
+  // ---------- free placement (away from any node) ----------
+  const raycaster = new THREE.Raycaster(), ndc = new THREE.Vector2();
+  const _cands = [];
+  function surfaceAt(px, py, out){
+    ndc.set((px / innerWidth) * 2 - 1, -(py / innerHeight) * 2 + 1);
+    raycaster.setFromCamera(ndc, camera);
+    _cands.length = 0;
+    for (const m of ctx.stickMeshes) _cands.push(m);
+    for (const m of ctx.ragdollMeshes) _cands.push(m);
+    _cands.push(ctx.tableMesh);
+    const hits = raycaster.intersectObjects(_cands, false);
+    if (hits.length){ out.copy(hits[0].point); return hits[0].object === ctx.tableMesh ? 'table' : 'part'; }
+    const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+    return raycaster.ray.intersectPlane(plane, out) ? 'table' : null;
+  }
+  const LEAN_DEG = 30;
+  function freeQuat(out){
+    const yaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), g.freeTurn * STEP_DEG * DEG);
+    if (g.members.length > 1 || g.baseQuat){                // a carried piece keeps its own attitude
+      return out.copy(yaw).multiply(g.baseQuat || _q.identity());
+    }
+    if (!g.part.stick || g.poseMode === 'lay') return out.copy(yaw);
+    const tilt = g.poseMode === 'stand' ? 90 : 90 - LEAN_DEG;
+    return out.copy(yaw).multiply(_q.setFromAxisAngle(new THREE.Vector3(0, 0, 1), tilt * DEG));
+  }
+  const _free = new THREE.Vector3();
+  function solveFree(px, py){
+    const where = surfaceAt(px, py, _free);
+    if (!where) return null;
+    const pos = _free.clone(), quat = freeQuat(new THREE.Quaternion());
+    if (!g.part.stick){ pos.y = 0; return { pos, quat }; }   // the doll stands on the table
+    if (where === 'table' && g.members.length === 1){         // the mat's 1 cm grid as a soft 5 mm grid
+      for (const k of ['x', 'z']){
+        const r = Math.round(pos[k] / 0.005) * 0.005;
+        if (Math.abs(pos[k] - r) < 0.0015) pos[k] = r;
+      }
+    }
+    pos.y = dropY(pos, quat);
+    return { pos, quat };
+  }
+  function dropY(pos, quat){
+    if (g.members.length === 1){
+      const he = memberHE(g.members[0]);
+      return ctx.solveDropY(pos.x, pos.z, quat, he[0], he[1], he[2], null);
+    }
+    const items = g.members.map(m => {
+      const he = memberHE(m);
+      return { rec: { halfExtents: new THREE.Vector3(he[0], he[1], he[2]), body: null, cuboid: null },
+        relPos: m.relPos, relQuat: m.relQuat };
+    });
+    return ctx.solveGroupDropY(pos.x, pos.z, quat, items);
+  }
+
+  // ---------- the per-pointer solve ----------
+  function solve(){
+    g.dirty = false;
+    if (!g.part || !g.pointer.has){ g.hasPose = false; g.snap = null; return; }
+    const { x, y } = g.pointer;
+    const nodesOk = ctx.buildMode && g.part.stick;
+    const hit = nodesOk ? nearestNode(x, y) : null;
+    if (hit){
+      const key = `${hit.rec.id}:${hit.index}`;
+      const sameSpot = g.snap && g.snap.key === key && g.snap.rec === hit.rec;
+      if (!sameSpot){
+        const cands = buildCands(hit.rec, hit.index);
+        if (cands.length){
+          g.jointTurn = 0;
+          g.snap = { rec: hit.rec, index: hit.index, key, cands, fitIndex: 0 };
+          ringPulse = 1;
+          if (ctx.tick) ctx.tick();
+        } else g.snap = null;
+      }
+      if (g.snap){
+        const c = g.snap.cands[g.snap.fitIndex % g.snap.cands.length];
+        const pose = candPose(c);
+        g.snap.cand = c; g.snap.point = c.tn.pos.clone(); g.snap.normal = c.tn.normal.clone();
+        g.snap.deg = pose.deg;
+        g.pose.pos.copy(pose.pos); g.pose.quat.copy(pose.quat);
+        g.valid = isClear(g.pose, c.rec);
+        g.grounded = isGrounded(lowest(g.pose));
+        g.hasPose = true;
+        return;
+      }
+    }
+    g.snap = null;
+    const free = solveFree(x, y);
+    if (!free){ g.hasPose = false; return; }
+    g.pose.pos.copy(free.pos); g.pose.quat.copy(free.quat);
+    g.valid = !g.part.stick || isClear(g.pose, null);
+    g.grounded = true;
+    g.hasPose = true;
+  }
+
+  // ---------- arming ----------
+  function setMembers(tpl, members){
+    g.members = members || [{ tpl, relPos: new THREE.Vector3(), relQuat: new THREE.Quaternion() }];
+    for (const m of ghostMeshes) m.visible = false;
+    g.members.forEach((m, i) => {
+      let mesh = ghostMeshes[i];
+      if (!mesh){ mesh = new THREE.Mesh(undefined, matOk); mesh.renderOrder = 3; ghostRoot.add(mesh); ghostMeshes[i] = mesh; }
+      mesh.geometry = g.part.ghostGeometry(ctx, m.tpl);
+      mesh.position.copy(m.relPos); mesh.quaternion.copy(m.relQuat);
+      mesh.visible = true;
+    });
+  }
+  function arm(kind, opts = {}){
+    const part = partByKind(kind);
+    if (!part) return false;
+    if (g.move) cancelMove();
+    g.part = part;
+    g.tpl = opts.tpl || part.template(ctx, opts.from || null);
+    g.reuse = !opts.move;
+    g.baseQuat = opts.baseQuat || null;
+    g.innerBonds = opts.innerBonds || [];
+    g.move = opts.move || null;
+    if (opts.poseMode) g.poseMode = opts.poseMode;
+    if (opts.freeTurn != null) g.freeTurn = opts.freeTurn;
+    setMembers(g.tpl, opts.members);
+    g.snap = null; g.jointTurn = 0; g.parked = false; g.dragging = false;
+    g.shownFresh = true;
+    g.dirty = true;
+    if (opts.pointer) setPointer(opts.pointer.x, opts.pointer.y);
+    emit();
+    return true;
+  }
+  function disarm(){
+    if (g.move) cancelMove();
+    g.part = null; g.tpl = null; g.members = null; g.snap = null; g.hasPose = false;
+    g.parked = false; g.dragging = false; g.baseQuat = null;
+    ghostRoot.visible = false; ring.visible = false; dots.visible = false;
+    emit();
+  }
+  function cancelMove(){
+    const snap = g.move.snap; g.move = null;
+    try { ctx.loadScene(snap, { history: true }); } catch (_) {}
+  }
+
+  function setPointer(x, y){
+    g.pointer.x = x; g.pointer.y = y; g.pointer.has = true; g.dirty = true;
+  }
+  function clearPointer(){ g.pointer.has = false; g.dirty = true; }
+
+  // ---------- turn / fit / stand ----------
+  function turn(steps = 1){
+    if (!g.part) return false;
+    if (g.snap) g.jointTurn += steps;
+    else g.freeTurn = ((g.freeTurn + steps) % 24 + 24) % 24;
+    g.dirty = true; if (ctx.tick) ctx.tick(); emit();
+    return true;
+  }
+  function fit(dir = 1){
+    if (!g.part || !g.snap) { if (ctx.deny) ctx.deny(); return false; }
+    const n = g.snap.cands.length;
+    g.snap.fitIndex = ((g.snap.fitIndex + dir) % n + n) % n;
+    g.jointTurn = 0; g.dirty = true; ringPulse = 1;
+    if (ctx.tick) ctx.tick(); emit();
+    return true;
+  }
+  function stand(mode){
+    if (!g.part || !g.part.stick) return false;
+    const order = g.part.poses;
+    if (mode === true) mode = 'stand';
+    else if (mode === false) mode = 'lay';
+    g.poseMode = order.includes(mode) ? mode : order[(order.indexOf(g.poseMode) + 1) % order.length];
+    g.baseQuat = null;
+    g.dirty = true; emit();
+    return g.poseMode;
+  }
+
+  // ---------- placement ----------
+  const jitter = (s) => (Math.random() - 0.5) * 2 * s;
+  function jitteredPose(){
+    const pos = g.pose.pos.clone(), quat = g.pose.quat.clone();
+    if (!g.part.stick) return { pos, quat };
+    const rot = jitter(0.5 * DEG), slide = 0.0003;
+    if (g.snap){
+      const c = g.snap.cand, P = g.snap.point;
+      const axis = c.rule.solve === 'hinge'
+        ? new THREE.Vector3(1, 0, 0).applyQuaternion(quat)       // apex: twist about its own axis
+        : g.snap.normal.clone();                                  // lap/butt: turn in the joint plane
+      const dq = new THREE.Quaternion().setFromAxisAngle(axis, rot);
+      pos.sub(P).applyQuaternion(dq).add(P); quat.premultiply(dq);
+      const t1 = new THREE.Vector3().crossVectors(axis, Math.abs(axis.y) < .9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0)).normalize();
+      if (c.rule.solve === 'hinge') pos.addScaledVector(new THREE.Vector3(0, 0, 1).applyQuaternion(quat), jitter(slide));
+      else {
+        const t2 = new THREE.Vector3().crossVectors(axis, t1);
+        pos.addScaledVector(t1, jitter(slide)).addScaledVector(t2, jitter(slide));
+      }
+      return { pos, quat };
+    }
+    const dq = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), rot);
+    quat.premultiply(dq);
+    pos.x += jitter(slide); pos.z += jitter(slide);
+    pos.y = dropY(pos, quat);
+    return { pos, quat };
+  }
+
+  // touching AT A NODE: one part's node lies on (within 1.2 mm of) the other's box
+  const _inv = new THREE.Quaternion(), _l = new THREE.Vector3();
+  function nodeTouch(a, b){
+    for (const [p, q] of [[a, b], [b, a]]){
+      const he = q.halfExtents;
+      _inv.copy(q.currQuat).invert();
+      for (const n of worldNodes(p)){
+        _l.copy(n.pos).sub(q.currPos).applyQuaternion(_inv);
+        const dx = Math.max(0, Math.abs(_l.x) - he.x), dy = Math.max(0, Math.abs(_l.y) - he.y),
+              dz = Math.max(0, Math.abs(_l.z) - he.z);
+        if (Math.hypot(dx, dy, dz) < 0.0012) return n.pos.clone();
+      }
+    }
+    return null;
+  }
+  function autoBond(rec, skip){
+    let n = 0;
+    for (const s of ctx.sticks){
+      if (s === rec || skip.has(s) || s.cured) continue;
+      if (s.currPos.distanceTo(rec.currPos) > (s.len + rec.len) / 2 + 0.01) continue;
+      if (!ctx.inContact(rec, s)) continue;
+      const at = nodeTouch(rec, s);
+      if (at && ctx.bondSticks(s, rec, at)) n++;
+    }
+    return n;
+  }
+
+  function place(){
+    if (!g.part) return null;
+    if (g.dirty) solve();
+    if (!g.hasPose || !g.valid || (g.part.stick && !ctx.buildMode) || (!g.part.runOk && !ctx.buildMode)){
+      if (ctx.deny) ctx.deny();
+      flashBlocked();
+      return null;
+    }
+    const snapScene = ctx.buildMode ? (g.move ? g.move.snap : ctx.snapshotScene()) : null;
+    const pose = jitteredPose();
+    const recs = [];
+    eachMember(pose, (m, p, q) => {
+      const rec = g.part.spawn(ctx, { pos: p.clone(), quat: q.clone() }, m.tpl);
+      recs.push(rec);
+    });
+    if (recs.some(r => !r)){ if (ctx.deny) ctx.deny(); return null; }
+    let bonds = 0;
+    if (g.part.stick){
+      for (const b of g.innerBonds){
+        const at = V(b.bead).applyQuaternion(pose.quat).add(pose.pos);
+        if (ctx.bondSticks(recs[b.ai], recs[b.bi], at)) bonds++;
+      }
+      const own = new Set(recs);
+      if (g.snap && ctx.sticks.includes(g.snap.rec)){
+        if (ctx.bondSticks(g.snap.rec, recs[0], g.snap.point)) bonds++;
+        own.add(g.snap.rec);
+        for (const r of recs) bonds += autoBond(r, own);
+      } else for (const r of recs) bonds += autoBond(r, own);
+    }
+    if (snapScene) ctx.pushUndoSnapshot(snapScene);
+    ctx.clack(0.7, recs[0].len);
+    if (ctx.metrics) ctx.metrics.onPlace();
+    const placed = recs[0];
+    const joint = g.snap ? g.snap.cand.rule.type : null;
+    window.__leanto.lastPlacement = { id: placed.id || null, joint, bonds, kind: g.part.kind };
+    ringPulse = 1.4;
+    if (g.move){ g.move = null; }
+    if (!g.reuse){ disarm(); }
+    else {
+      g.snap = null; g.dirty = true; g.parked = false;
+      if (isTouch()) clearPointer();       // phone: the next ghost waits for the next touch
+    }
+    emit();
+    return placed;
+  }
+  let blockedFlash = 0;
+  function flashBlocked(){ blockedFlash = 0.35; }
+
+  // ---------- Move / Copy from a placed part ----------
+  function attitudeOf(rec){
+    const ax = new THREE.Vector3(1, 0, 0).applyQuaternion(rec.currQuat);
+    const tilt = Math.acos(Math.min(1, Math.abs(ax.y))) / DEG;         // 0 = upright
+    const mode = tilt < 8 ? 'stand' : Math.abs(tilt - LEAN_DEG) < 8 ? 'lean' : 'lay';
+    return mode;
+  }
+  function pickUp(rec, whole){
+    if (!ctx.buildMode || !rec || rec.cured || rec.articulated) return false;
+    const snap = ctx.snapshotScene();
+    const group = whole ? ctx.assemblyOf(rec) : [rec];
+    const inv = rec.currQuat.clone().invert();
+    const members = group.map(m => ({
+      tpl: { len: m.len, ends: m.ends.slice(), tint: '#' + m.tint.getHexString(), rough: m.rough },
+      relPos: m.currPos.clone().sub(rec.currPos).applyQuaternion(inv),
+      relQuat: inv.clone().multiply(m.currQuat),
+    }));
+    const innerBonds = [];
+    if (whole){
+      for (const j of ctx.joints){
+        const ai = group.indexOf(j.a), bi = group.indexOf(j.b);
+        if (ai < 0 || bi < 0) continue;
+        const w = j.bead.getWorldPosition(new THREE.Vector3()).sub(rec.currPos).applyQuaternion(inv);
+        innerBonds.push({ ai, bi, bead: [w.x, w.y, w.z] });
+      }
+    }
+    // the carried piece keeps its attitude; yaw turns in 15° steps from there
+    let baseQuat = null, poseMode = 'lay';
+    if (whole && group.length > 1) baseQuat = rec.currQuat.clone();
+    else {
+      poseMode = attitudeOf(rec);
+      if (poseMode === 'lay' && Math.abs(new THREE.Vector3(1, 0, 0).applyQuaternion(rec.currQuat).y) > 0.1)
+        baseQuat = rec.currQuat.clone();
+    }
+    let freeTurn = 0;
+    if (!baseQuat){
+      const ax = new THREE.Vector3(1, 0, 0).applyQuaternion(rec.currQuat);
+      const yaw = poseMode === 'lay' ? Math.atan2(-ax.z, ax.x)
+        : Math.atan2(new THREE.Vector3(0, 0, 1).applyQuaternion(rec.currQuat).x, new THREE.Vector3(0, 0, 1).applyQuaternion(rec.currQuat).z);
+      freeTurn = ((Math.round(yaw / (STEP_DEG * DEG)) % 24) + 24) % 24;
+    }
+    // lift it off the table: its bonds go with it (Cancel restores everything exactly)
+    for (const m of group) ctx.removeStick(m);
+    ctx.refreshQueries();
+    const sp = { x: 0, y: 0 };
+    projectPx(rec.currPos, sp);
+    arm(partOfRec(rec).kind, { tpl: members[0].tpl, members, innerBonds, move: { snap }, baseQuat,
+      poseMode, freeTurn, pointer: { x: sp.x, y: sp.y } });
+    g.parked = isTouch();
+    return true;
+  }
+  function copyOf(rec){
+    if (!rec || rec.articulated) return false;
+    const part = partOfRec(rec);
+    if (!part) return false;
+    return arm(part.kind, { tpl: part.template(ctx, rec), poseMode: attitudeOf(rec) });
+  }
+
+  // ---------- attach-by-index (scripting / tests) ----------
+  function attachTo(rec, nodeIndex, opts = {}){
+    if (!g.part || !rec) return false;
+    const n = worldNodes(rec)[nodeIndex];
+    if (!n) return false;
+    const sp = { x: 0, y: 0 };
+    if (!projectPx(n.pos, sp)) return false;
+    g.pointer.x = sp.x; g.pointer.y = sp.y; g.pointer.has = true;
+    const cands = buildCands(rec, nodeIndex);
+    if (!cands.length) return false;
+    // put the requested target node's fits first, keeping their score order
+    cands.sort((a, b) => (b.tn.index === nodeIndex) - (a.tn.index === nodeIndex));
+    g.snap = { rec, index: nodeIndex, key: `${rec.id}:${nodeIndex}`, cands, fitIndex: 0 };
+    if (opts.fit != null){
+      const want = typeof opts.fit === 'number' ? opts.fit
+        : cands.findIndex(c => c.rule.type === opts.fit && c.tn.index === nodeIndex);
+      g.snap.fitIndex = Math.max(0, want) % cands.length;
+    }
+    g.jointTurn = opts.turn || 0;
+    const c = g.snap.cands[g.snap.fitIndex];
+    const pose = candPose(c);
+    g.snap.cand = c; g.snap.point = c.tn.pos.clone(); g.snap.normal = c.tn.normal.clone(); g.snap.deg = pose.deg;
+    g.pose.pos.copy(pose.pos); g.pose.quat.copy(pose.quat);
+    g.valid = isClear(g.pose, rec); g.grounded = isGrounded(lowest(g.pose));
+    g.hasPose = true; g.dirty = false; g.parked = true;
+    emit();
+    return true;
+  }
+
+  // ---------- Cut guide ----------
+  const cut = { rec: null, frac: null, snapped: false, ok: false };
+  function cutHover(rec, px, py){
+    cut.rec = rec; cut.ok = false;
+    if (!rec || rec.cured || !ctx.buildMode){ ctx.snipHover(null, null); return false; }
+    const a = new THREE.Vector3(1, 0, 0).applyQuaternion(rec.currQuat).multiplyScalar(-rec.len / 2).add(rec.currPos);
+    const b = new THREE.Vector3(1, 0, 0).applyQuaternion(rec.currQuat).multiplyScalar(rec.len / 2).add(rec.currPos);
+    const sa = { x: 0, y: 0 }, sb = { x: 0, y: 0 };
+    if (!projectPx(a, sa) || !projectPx(b, sb)){ ctx.snipHover(null, null); return false; }
+    const dx = sb.x - sa.x, dy = sb.y - sa.y, l2 = dx * dx + dy * dy || 1;
+    let t = THREE.MathUtils.clamp(((px - sa.x) * dx + (py - sa.y) * dy) / l2, 0, 1);
+    const dist = Math.hypot(px - (sa.x + t * dx), py - (sa.y + t * dy));
+    const lenPx = Math.sqrt(l2), tol = (isTouch() ? 18 : 11) / lenPx;
+    cut.snapped = false;
+    let near = null;                                   // the closest mark within reach wins
+    for (const f of CUT_FRACTIONS) if (Math.abs(t - f) < tol && (near == null || Math.abs(t - f) < Math.abs(t - near))) near = f;
+    if (near != null){ t = near; cut.snapped = true; }
+    cut.frac = t;
+    // a snapped cut centres the 0.4 mm kerf on the mark, so halves come out equal
+    const KERF = 0.0004;
+    const lx = cut.snapped ? t * rec.len - KERF / 2 - rec.len / 2 : t * rec.len - rec.len / 2;
+    const p = new THREE.Vector3(1, 0, 0).applyQuaternion(rec.currQuat).multiplyScalar(lx).add(rec.currPos);
+    ctx.snipHover(rec, p, cut.snapped);
+    cut.ok = dist < (isTouch() ? 44 : 30);
+    return cut.ok;
+  }
+  function cutCommit(){
+    if (!cut.rec || !cut.ok) return false;
+    const ok = ctx.snip();
+    cut.rec = null;
+    return ok;
+  }
+  function cutClear(){ cut.rec = null; cut.ok = false; ctx.snipHover(null, null); }
+
+  // ---------- per-frame visuals ----------
+  const _ring = new THREE.Vector3();
+  function pxScale(px){ return px / innerHeight * 2 * Math.tan(camera.fov * DEG / 2); }
+  function frame(dt){
+    if (g.part && g.dirty) solve();
+    const show = !!g.part && g.hasPose && (g.pointer.has || g.parked);
+    ghostRoot.visible = show;
+    if (show){
+      // a fast critically-damped follow: snaps read as a quick click, never as lag
+      const k = g.shownFresh ? 1 : 1 - Math.exp(-dt * 38);
+      g.shownFresh = false;
+      g.shown.pos.lerp(g.pose.pos, k); g.shown.quat.slerp(g.pose.quat, k);
+      ghostRoot.position.copy(g.shown.pos); ghostRoot.quaternion.copy(g.shown.quat);
+      blockedFlash = Math.max(0, blockedFlash - dt);
+      const bad = !g.valid || blockedFlash > 0 || (!ctx.buildMode && !g.part.runOk);
+      for (const m of ghostMeshes) m.material = bad ? matBad : matOk;
+    } else g.shownFresh = true;
+
+    // ring on the joint
+    if (show && g.snap){
+      ringPulse = Math.max(0, ringPulse - dt * 6);
+      ring.visible = true; ring.position.copy(g.snap.point);
+      ring.scale.setScalar(pxScale((isTouch() ? 34 : 26) * (1 + ringPulse * 0.6)));
+      ring.material.color.setHex(g.valid ? 0xffffff : 0xb89a9a);
+    } else ring.visible = false;
+
+    // node dots on the sticks near the pointer (and the cut marks while cutting)
+    const pos = dotGeo.attributes.position, col = dotGeo.attributes.color;
+    let n = 0;
+    const pr = renderer().getPixelRatio();
+    if (cut.rec && ctx.sticks.includes(cut.rec)){
+      for (const f of CUT_FRACTIONS){
+        _ring.set(1, 0, 0).applyQuaternion(cut.rec.currQuat).multiplyScalar((f - 0.5) * cut.rec.len).add(cut.rec.currPos);
+        _ring.addScaledVector(toCamera(_ring).clone(), 0.0012);
+        pos.setXYZ(n, _ring.x, _ring.y, _ring.z);
+        const c = cut.snapped && Math.abs(cut.frac - f) < 1e-6 ? DOT_HOT : DOT_CUT;
+        col.setXYZ(n, c.r, c.g, c.b); n++;
+      }
+    } else if (show && g.part.stick && ctx.buildMode){
+      const near = sticksNear(g.pointer.x, g.pointer.y, isTouch() ? 150 : 120).slice(0, 8);
+      for (const { rec } of near){
+        const ns = worldNodes(rec);
+        const cam = toCamera(rec.currPos).clone();
+        const top = ns[0].normal.dot(cam) >= 0 ? 1 : -1;
+        for (const nd of ns){
+          if (nd.kind === 'face' && nd.face !== top) continue;
+          if (n >= MAX_DOTS) break;
+          const hot = g.snap && g.snap.rec === rec && (g.snap.cand.tn.index === nd.index ||
+            (nd.kind === 'face' && g.snap.cand.tn.kind === 'face' && g.snap.cand.tn.t === nd.t));
+          pos.setXYZ(n, nd.pos.x, nd.pos.y, nd.pos.z);
+          const c = hot ? DOT_HOT : DOT_IDLE;
+          col.setXYZ(n, c.r, c.g, c.b); n++;
+        }
+      }
+    }
+    dotGeo.setDrawRange(0, n);
+    pos.needsUpdate = true; col.needsUpdate = true;
+    dots.material.size = (isTouch() ? 12 : 9) * pr;
+    dots.visible = n > 0;
+    emit();
+  }
+  const renderer = () => ctx.renderer;
+
+  // ---------- state out ----------
+  function state(){
+    const c = g.snap && g.snap.cand;
+    return {
+      armed: g.part ? g.part.kind : null,
+      moving: !!g.move,
+      pose: g.hasPose ? { pos: g.pose.pos.toArray().map(v => +v.toFixed(5)),
+                          quat: g.pose.quat.toArray().map(v => +v.toFixed(5)) } : null,
+      valid: !!(g.part && g.hasPose && g.valid),
+      grounded: !!g.grounded,
+      node: c ? { stickId: c.rec.id, nodeIndex: c.tn.index, ghostNode: c.gi } : null,
+      joint: c ? c.rule.type : null,
+      angle: c && g.snap.deg != null ? +g.snap.deg.toFixed(2) : null,
+      fitIndex: g.snap ? g.snap.fitIndex : null,
+      fits: g.snap ? g.snap.cands.length : 0,
+      turn: g.snap ? g.jointTurn : g.freeTurn,
+      stand: g.part && g.part.stick ? g.poseMode : null,
+      parked: g.parked,
+      len: g.tpl && g.tpl.len ? +g.tpl.len.toFixed(5) : null,
+      members: g.members ? g.members.length : 0,
+    };
+  }
+  function emit(){
+    const s = state();
+    const key = `${s.armed}|${s.joint}|${s.valid}|${s.parked}|${s.stand}|${s.fitIndex}|${!!s.pose}|${s.moving}`;
+    if (key === g.lastEmit) return;
+    g.lastEmit = key;
+    if (ctx.onBuilderChange) ctx.onBuilderChange(s);
+  }
+
+  const api = {
+    arm, disarm, setPointer, clearPointer, turn, fit, stand, place, pickUp, copyOf, attachTo,
+    worldNodes, frame, state, cutHover, cutCommit, cutClear,
+    get armed(){ return g.part; }, get moving(){ return !!g.move; },
+    get parked(){ return g.parked; }, set parked(v){ g.parked = !!v; emit(); },
+    get dragging(){ return g.dragging; }, set dragging(v){ g.dragging = !!v; },
+    get pointer(){ return g.pointer; },
+    projectPx,
+  };
+  ctx.builder = api;
+  return api;
+}
