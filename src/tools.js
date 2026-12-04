@@ -1,7 +1,6 @@
 // tools.js — fabrication & builder ergonomics.
-// SNIP (S): hover a stick and a cut line tracks the cursor; click to snip it in two.
-// STAMP (D): duplicate the last-placed stick under the cursor with handmade jitter;
-//   hold D and sweep the cursor to lay a whole course of planks (spacing from hand speed).
+// CUT: the builder's Cut guide (builder.js) positions a cut line on a selected stick,
+//   snapping to the quarter/third/half marks; a tap snips it into two pieces.
 // UNDO / REDO (Ctrl+Z / Ctrl+Y): snapshot command stack, BUILD-only, flushed on the RUN reveal.
 
 import * as THREE from './vendor/three/three.module.min.js';
@@ -26,7 +25,7 @@ export function createTools(ctx) {
   }
 
   const _ux = new THREE.Vector3(), _p = new THREE.Vector3(), _up = new THREE.Vector3();
-  function snipHover(rec, point){            // called by main's pointermove raycast
+  function snipHover(rec, point, snapped){   // called by the builder's Cut guide
     if (!rec || rec.cured || !ctx.buildMode){ mark.visible = false; hoverRec = null; return; }
     const t = rec.body.translation(), r = rec.body.rotation();
     const q = new THREE.Quaternion(r.x, r.y, r.z, r.w);
@@ -37,14 +36,14 @@ export function createTools(ctx) {
     const legal = lenL >= MIN_PIECE && lenR >= MIN_PIECE;
     hoverRec = legal ? rec : null; hoverLx = lx;
     mark.visible = true;
-    markMat.color.setHex(legal ? 0x7a2020 : 0x3a3a3a);
+    markMat.color.setHex(!legal ? 0x3a3a3a : snapped ? 0xd98a1c : 0x7a2020);
     _up.set(0, 1, 0).applyQuaternion(q);
     mark.position.set(t.x, t.y, t.z).addScaledVector(_ux, lx).addScaledVector(_up, 0.0004);
     mark.quaternion.copy(q);
     mark.scale.set(1, 1, ctx.STICK.W * 1.7);
   }
 
-  function snip(){                           // called by main's pointerdown in SNIP mode
+  function snip(){                           // called by the builder's Cut tap
     const rec = hoverRec;
     if (!rec) { ctx.deny(); return false; }
     const t = rec.body.translation(), r = rec.body.rotation();
@@ -63,37 +62,6 @@ export function createTools(ctx) {
     ctx.clack();
     pushUndoSnapshot(snap);                  // undo respawns the original and re-bonds partners
     return true;
-  }
-
-  // ---------- stamp: the course-laying tool ----------
-  // No snapping, ever: every stamp gets fresh tint and a hair of positional + yaw jitter,
-  // so a stamped wall reads handmade, not extruded.
-  const _sq = new THREE.Quaternion(), _yawJ = new THREE.Quaternion();
-  const _lastStamp = new THREE.Vector3();
-  let runArmed = false;                      // true while D is held (plank-run gesture)
-
-  function stampAt(point){
-    const tpl = ctx.lastPlaced;
-    if (!ctx.buildMode || !tpl || !ctx.sticks.includes(tpl)) { ctx.deny(); return null; }
-    _yawJ.setFromAxisAngle(_up.set(0, 1, 0), (Math.random()-0.5) * (Math.PI/60));   // ±1.5°
-    _sq.copy(tpl.currQuat).premultiply(_yawJ);
-    const x = point.x + (Math.random()-0.5)*0.003;                                   // ±1.5mm
-    const z = point.z + (Math.random()-0.5)*0.003;
-    const snap = snapshotScene();
-    const rec = ctx.spawnStick(x, 0, z, 0,
-      { rest: true, len: tpl.len, ends: tpl.ends.slice(), quat: _sq });
-    if (rec){
-      ctx.lastPlaced = rec;
-      _lastStamp.set(x, 0, z);
-      pushUndoSnapshot(snap);
-      ctx.clack();
-    }
-    return rec;
-  }
-  function stampRun(point){                  // hold D + sweep: stamp when the hand has travelled a stick-width
-    if (!runArmed) return;
-    const d = Math.hypot(point.x - _lastStamp.x, point.z - _lastStamp.z);
-    if (d > ctx.STICK.W * 1.1) stampAt(point);
   }
 
   // ---------- undo / redo ----------
@@ -136,9 +104,6 @@ export function createTools(ctx) {
   ctx.setSnipMode = setSnipMode;
   ctx.snipHover = snipHover;
   ctx.snip = snip;
-  ctx.stampAt = stampAt;
-  ctx.stampRun = stampRun;
-  ctx.setStampRun = (on) => { runArmed = on; };
   ctx.snapshotScene = snapshotScene;
   ctx.pushUndoSnapshot = pushUndoSnapshot;
   ctx.undo = undo;
