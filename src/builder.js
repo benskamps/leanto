@@ -102,7 +102,12 @@ export function createBuilder(ctx) {
     hasPose: false, valid: false, grounded: false,
     pointer: { x: 0, y: 0, has: false },
     dragging: false, parked: false,
-    poseMode: 'lay', freeTurn: 0, jointTurn: 0,
+    poseMode: 'lay', freeTurn: 0,
+    turns: { lap: 0, butt: 0, apex: 0 },   // joint turn per joint type: kept across nodes and placements
+    standYaw: 0,                 // radians: a fresh standing ghost shows a broad face to the camera
+    noSnap: false,               // Alt held: place freely, no clicking onto nodes
+    freeOnly: false,             // a phone's first parked ghost rests free until the next drag
+    lastFree: null,              // { x, y, pos } the last free pose (a ray over the sky keeps it)
     snap: null,                  // { rec, index, cands, fitIndex, key, point, normal, cand }
     dirty: true,
     lastEmit: '',
@@ -171,10 +176,15 @@ export function createBuilder(ctx) {
     });
     return low;
   }
+  // the mat is not an obstacle for a joint pose that only grazes it (a hanging leg that is
+  // a hair too long, rounding): up to MAT_TOL into the mat still counts as resting on it
+  const MAT_TOL = 0.0015;
   function isClear(pose, exclude){
     let hit = false;
     const skip = exclude && exclude.body ? exclude.body.handle : -1;
-    const pred = (col) => { const p = col.parent(); return !(p && p.handle === skip); };
+    const table = ctx.tableBody ? ctx.tableBody.handle : -2;
+    if (lowest(pose) < -MAT_TOL) return false;
+    const pred = (col) => { const p = col.parent(); return !(p && (p.handle === skip || p.handle === table)); };
     eachMember(pose, (m, p, q) => {
       if (hit) return;
       ctx.world.intersectionsWithShape({ x: p.x, y: p.y, z: p.z }, { x: q.x, y: q.y, z: q.z, w: q.w },
@@ -183,13 +193,14 @@ export function createBuilder(ctx) {
     });
     return !hit;
   }
-  const isGrounded = (low) => low > -0.0006 && low < 0.0012;
+  const isGrounded = (low) => low > -MAT_TOL && low < 0.0012;
 
   // ---------- candidates at a hovered spot ----------
-  function candPose(c){
+  const turnOf = (c) => g.turns[c.rule.type] || 0;
+  function candPose(c, steps = turnOf(c)){
     const rule = c.rule;
     if (rule.solve === 'hinge'){
-      let deg = THREE.MathUtils.clamp(rule.defaultDeg + g.jointTurn * STEP_DEG, rule.minDeg, rule.maxDeg);
+      let deg = THREE.MathUtils.clamp(rule.defaultDeg + steps * STEP_DEG, rule.minDeg, rule.maxDeg);
       let pose = solveHinge(c.tn, c.gn, deg, c.plane);
       // feet find the floor: within a few degrees of the step, the free end settles onto
       // the mat instead of floating above it or digging in (lengths vary by hand)
@@ -206,7 +217,7 @@ export function createBuilder(ctx) {
       pose.deg = deg;
       return pose;
     }
-    const deg = rule.defaultDeg + g.jointTurn * STEP_DEG;
+    const deg = rule.defaultDeg + steps * STEP_DEG;
     const pose = solveMate(c.tn, c.gn, deg);
     pose.deg = deg;
     return pose;
@@ -231,17 +242,28 @@ export function createBuilder(ctx) {
         }
       }
     }
-    const saveTurn = g.jointTurn; g.jointTurn = 0;
+    // Fits are ranked at their natural angle. What counts, most first: it fits (blocked
+    // fits sort last), its foot finds the mat, it matches the ghost's Stand mode (lying =
+    // a level axis, standing = an upright one), it sits on the face you are pointing at
+    // rather than its twin underneath, the joint's own preference, and it faces you.
+    // An apex on an end that points straight up or down is a poor default: a plank on a
+    // post wants a butt joint.
     const camDir = toCamera(hovered.pos).clone();
+    const _ax = new THREE.Vector3();
     for (const c of cands){
-      const pose = candPose(c), low = lowest(pose);
+      const pose = candPose(c, 0), low = lowest(pose);
       c.valid = isClear(pose, rec); c.grounded = isGrounded(low);
-      c.score = (c.valid ? 100 : 0) + (c.grounded ? 20 : 0) + (low > -0.0006 ? 5 : 0) + c.rule.prefer
-        + (c.rule.type === 'butt' && c.tn.normal.y < -0.5 ? 8 : 0)
+      const ay = Math.abs(_ax.set(1, 0, 0).applyQuaternion(pose.quat).y);
+      const modeFit = g.poseMode === 'stand' ? (ay > 0.9 ? 12 : 0)
+        : g.poseMode === 'lean' ? (ay > 0.3 && ay < 0.8 ? 8 : 0)
+        : (ay < 0.2 ? 12 : 0);
+      c.score = (c.valid ? 100 : 0) + (c.grounded ? 20 : 0) + (low > -MAT_TOL ? 5 : 0) + c.rule.prefer
+        + modeFit
+        + (c.tn === hovered ? 6 : 0)
         + (c.tn.normal.dot(camDir) > 0.05 ? 3 : 0)
+        - (c.rule.solve === 'hinge' && Math.abs(c.tn.normal.y) > 0.9 ? 10 : 0)
         - c.gn.fit * 0.5 - Math.abs(c.plane) * 0.75;
     }
-    g.jointTurn = saveTurn;
     cands.sort((a, b) => b.score - a.score);
     return cands;
   }
@@ -261,20 +283,33 @@ export function createBuilder(ctx) {
     out.sort((a, b) => a.d - b.d);
     return out;
   }
+  // The nearest dot wins. Where another stick's dots crowd in, the catch radius shrinks
+  // to half the gap to that stick's nearest dot (never under 10 px), so a near miss over
+  // a pile never grabs the neighbouring stick; a lone stick keeps the full 18 / 28 px.
   function nearestNode(px, py){
-    let best = null;
     const R = snapPx();
-    for (const { rec } of sticksNear(px, py, R + 4)){
-      const ns = worldNodes(rec);
-      for (const n of ns){
-        if (!projectPx(n.pos, _sp)) continue;
-        const d = Math.hypot(px - _sp.x, py - _sp.y);
-        if (d > R) continue;
-        // the two faces of one spot project ~1 px apart: prefer the face toward you
-        const facing = n.kind === 'face' ? n.normal.dot(toCamera(n.pos)) : 0;
-        const score = d - facing * 2;
-        if (!best || score < best.score) best = { rec, index: n.index, node: n, d, score };
+    const pts = [];
+    for (const { rec } of sticksNear(px, py, R * 2 + 8)){
+      for (const n of worldNodes(rec)){
+        const s = { x: 0, y: 0 };
+        if (!projectPx(n.pos, s)) continue;
+        pts.push({ rec, n, x: s.x, y: s.y, d: Math.hypot(px - s.x, py - s.y) });
       }
+    }
+    let best = null;
+    for (const p of pts){
+      if (p.d > R) continue;
+      let nn = Infinity;
+      for (const o of pts){
+        if (o.rec === p.rec) continue;
+        const dd = Math.hypot(o.x - p.x, o.y - p.y);
+        if (dd < nn) nn = dd;
+      }
+      if (p.d > Math.min(R, Math.max(10, nn * 0.5))) continue;
+      // prefer the face toward you
+      const facing = p.n.kind === 'face' ? p.n.normal.dot(toCamera(p.n.pos)) : 0;
+      const score = p.d - facing * 2;
+      if (!best || score < best.score) best = { rec: p.rec, index: p.n.index, node: p.n, d: p.d, score };
     }
     return best;
   }
@@ -302,12 +337,25 @@ export function createBuilder(ctx) {
     }
     if (!g.part.stick || g.poseMode === 'lay') return out.copy(yaw);
     const tilt = g.poseMode === 'stand' ? 90 : 90 - LEAN_DEG;
-    return out.copy(yaw).multiply(_q.setFromAxisAngle(new THREE.Vector3(0, 0, 1), tilt * DEG));
+    if (g.poseMode === 'stand' && g.standYaw)
+      out.setFromAxisAngle(new THREE.Vector3(0, 1, 0), g.freeTurn * STEP_DEG * DEG + g.standYaw);
+    else out.copy(yaw);
+    return out.multiply(_q.setFromAxisAngle(new THREE.Vector3(0, 0, 1), tilt * DEG));
   }
   const _free = new THREE.Vector3();
   function solveFree(px, py){
     const where = surfaceAt(px, py, _free);
     if (!where) return null;
+    // just above the build the ray skims over it and lands far back on the table: a
+    // small pointer move never makes the ghost leap across the table
+    const lf = g.lastFree;
+    if (lf && _free.distanceTo(lf.pos) > 0.08 && Math.hypot(px - lf.x, py - lf.y) < 40) _free.copy(lf.pos);
+    else g.lastFree = { x: px, y: py, pos: _free.clone() };
+    if (ctx.MAT){                             // free parts stay on (or just off) the cutting mat
+      const M = ctx.MAT, m = 0.04;
+      _free.x = THREE.MathUtils.clamp(_free.x, M.x0 - m, M.x1 + m);
+      _free.z = THREE.MathUtils.clamp(_free.z, M.z0 - m, M.z1 + m);
+    }
     const pos = _free.clone(), quat = freeQuat(new THREE.Quaternion());
     if (!g.part.stick){ pos.y = 0; return { pos, quat }; }   // the doll stands on the table
     if (where === 'table' && g.members.length === 1){         // the mat's 1 cm grid as a soft 5 mm grid
@@ -337,7 +385,7 @@ export function createBuilder(ctx) {
     g.dirty = false;
     if (!g.part || !g.pointer.has){ g.hasPose = false; g.snap = null; return; }
     const { x, y } = g.pointer;
-    const nodesOk = ctx.buildMode && g.part.stick;
+    const nodesOk = ctx.buildMode && g.part.stick && !g.noSnap && !g.freeOnly;
     const hit = nodesOk ? nearestNode(x, y) : null;
     if (hit){
       const key = `${hit.rec.id}:${hit.index}`;
@@ -345,7 +393,6 @@ export function createBuilder(ctx) {
       if (!sameSpot){
         const cands = buildCands(hit.rec, hit.index);
         if (cands.length){
-          g.jointTurn = 0;
           g.snap = { rec: hit.rec, index: hit.index, key, cands, fitIndex: 0 };
           ringPulse = 1;
           if (ctx.tick) ctx.tick();
@@ -396,8 +443,9 @@ export function createBuilder(ctx) {
     g.move = opts.move || null;
     if (opts.poseMode) g.poseMode = opts.poseMode;
     if (opts.freeTurn != null) g.freeTurn = opts.freeTurn;
+    g.standYaw = opts.move ? 0 : cameraFacingYaw();
     setMembers(g.tpl, opts.members);
-    g.snap = null; g.jointTurn = 0; g.parked = false; g.dragging = false;
+    g.snap = null; g.parked = false; g.dragging = false; g.freeOnly = false; g.lastFree = null;
     g.shownFresh = true;
     g.dirty = true;
     if (opts.pointer) setPointer(opts.pointer.x, opts.pointer.y);
@@ -416,24 +464,109 @@ export function createBuilder(ctx) {
     try { ctx.loadScene(snap, { history: true }); } catch (_) {}
   }
 
+  // a standing post turns a broad face to the camera, so rails lap along the row you see
+  function cameraFacingYaw(){
+    const d = new THREE.Vector3().subVectors(camera.position, ctx.controls ? ctx.controls.target : new THREE.Vector3());
+    if (Math.hypot(d.x, d.z) < 1e-6) return 0;
+    const step = STEP_DEG * DEG;
+    return Math.round(Math.atan2(d.z, -d.x) / step) * step;
+  }
   function setPointer(x, y){
-    g.pointer.x = x; g.pointer.y = y; g.pointer.has = true; g.dirty = true;
+    g.pointer.x = x; g.pointer.y = y; g.pointer.has = true; g.dirty = true; g.freeOnly = false;
+  }
+  function setNoSnap(on){
+    on = !!on;
+    if (on === g.noSnap) return;
+    g.noSnap = on; g.dirty = true;
+  }
+  // Phone: park the first ghost as a free part on the nearest clear patch of mat (never
+  // clicked onto the starter pile, never blocked), searching outward from (cx, cy) and
+  // staying between minY and maxY on screen.
+  function parkFree(cx, cy, minY, maxY){
+    if (!g.part) return false;
+    const R = snapPx() + 6, step = 22;
+    const spots = [];
+    for (let dy = -10; dy <= 10; dy++) for (let dx = -10; dx <= 10; dx++){
+      const x = cx + dx * step, y = cy + dy * step;
+      if (x < 24 || x > innerWidth - 24 || y < minY || y > maxY) continue;
+      spots.push({ x, y, d: Math.hypot(dx, dy * 1.3) + (dy < 0 ? 0.6 : 0) });   // nearer you first
+    }
+    spots.sort((a, b) => a.d - b.d);
+    g.lastFree = null;
+    for (const s of spots){
+      g.lastFree = null;
+      const free = solveFree(s.x, s.y);
+      if (!free || free.pos.y > 0.02) continue;              // on the mat, not on top of the pile
+      const M = ctx.MAT;
+      if (M && (free.pos.x < M.x0 + 0.04 || free.pos.x > M.x1 - 0.04 || free.pos.z < M.z0 + 0.03 || free.pos.z > M.z1 - 0.03)) continue;
+      g.pose.pos.copy(free.pos); g.pose.quat.copy(free.quat);
+      if (g.part.stick && !isClear(g.pose, null)) continue;
+      // keep clear of dots, so the first touch does not click it onto a stick
+      let crowded = false;
+      for (const { rec } of sticksNear(s.x, s.y, R + 40)){
+        for (const n of worldNodes(rec)){
+          if (projectPx(n.pos, _sp) && Math.hypot(_sp.x - s.x, _sp.y - s.y) < R + 30){ crowded = true; break; }
+        }
+        if (crowded) break;
+      }
+      if (crowded) continue;
+      g.pointer.x = s.x; g.pointer.y = s.y; g.pointer.has = true;
+      g.freeOnly = true; g.snap = null; g.dirty = true; g.parked = true;
+      g.lastFree = null;
+      emit();
+      return true;
+    }
+    g.lastFree = null;
+    return false;
+  }
+  // the aim a touch may need to put back: a two-finger gesture never moves a parked ghost
+  function aimState(){
+    return { pointer: { ...g.pointer }, parked: g.parked, snap: g.snap, turns: { ...g.turns },
+      freeTurn: g.freeTurn, freeOnly: g.freeOnly, hasPose: g.hasPose, valid: g.valid, grounded: g.grounded,
+      pos: g.pose.pos.clone(), quat: g.pose.quat.clone(), part: g.part };
+  }
+  function restoreAim(a){
+    if (!a || a.part !== g.part) return false;
+    Object.assign(g.pointer, a.pointer);
+    g.parked = a.parked; g.snap = a.snap; g.turns = { ...a.turns }; g.freeTurn = a.freeTurn;
+    g.freeOnly = a.freeOnly; g.hasPose = a.hasPose; g.valid = a.valid; g.grounded = a.grounded;
+    g.pose.pos.copy(a.pos); g.pose.quat.copy(a.quat);
+    if (g.snap && !ctx.sticks.includes(g.snap.rec)) g.snap = null;
+    g.dirty = !g.snap && g.pointer.has && !g.parked;
+    emit();
+    return true;
+  }
+  // the table was swapped under the ghost (undo / redo): forget the old joint, keep the part
+  function sceneChanged(){
+    if (!g.part) return;
+    g.snap = null; g.dirty = true;
   }
   function clearPointer(){ g.pointer.has = false; g.dirty = true; }
 
   // ---------- turn / fit / stand ----------
   function turn(steps = 1){
     if (!g.part) return false;
-    if (g.snap) g.jointTurn += steps;
+    if (g.snap){
+      const t = g.snap.cand ? g.snap.cand.rule.type : g.snap.cands[g.snap.fitIndex % g.snap.cands.length].rule.type;
+      g.turns[t] = (g.turns[t] || 0) + steps;
+      if (g.snap.cand && g.snap.cand.rule.solve === 'mate') g.turns[t] = ((g.turns[t] % 24) + 24) % 24;
+    }
     else g.freeTurn = ((g.freeTurn + steps) % 24 + 24) % 24;
     g.dirty = true; if (ctx.tick) ctx.tick(); emit();
     return true;
+  }
+  // Flip: the same joint turned half way round (a beam pointing the other way). An apex
+  // opens within its own range instead, so it has no flip.
+  function flip(){
+    if (!g.part) return false;
+    if (g.snap && g.snap.cand && g.snap.cand.rule.solve === 'hinge'){ if (ctx.deny) ctx.deny(); return false; }
+    return turn(12);
   }
   function fit(dir = 1){
     if (!g.part || !g.snap) { if (ctx.deny) ctx.deny(); return false; }
     const n = g.snap.cands.length;
     g.snap.fitIndex = ((g.snap.fitIndex + dir) % n + n) % n;
-    g.jointTurn = 0; g.dirty = true; ringPulse = 1;
+    g.dirty = true; ringPulse = 1;
     if (ctx.tick) ctx.tick(); emit();
     return true;
   }
@@ -490,6 +623,18 @@ export function createBuilder(ctx) {
       }
     }
     return null;
+  }
+  // touching ANYWHERE: the two boxes' real surface gap is under 1.2 mm (the Glue button)
+  function surfaceTouch(a, b){
+    if (!a.cuboid || !b.cuboid) return null;
+    const pa = a.currPos, qa = a.currQuat, pb = b.currPos, qb = b.currQuat;
+    let c = null;
+    try {
+      c = a.cuboid.contactShape({ x: pa.x, y: pa.y, z: pa.z }, { x: qa.x, y: qa.y, z: qa.z, w: qa.w },
+        b.cuboid, { x: pb.x, y: pb.y, z: pb.z }, { x: qb.x, y: qb.y, z: qb.z, w: qb.w }, 0.0012);
+    } catch (_) { return null; }
+    if (!c || c.distance > 0.0012) return null;
+    return new THREE.Vector3(c.point1.x, c.point1.y, c.point1.z).add(new THREE.Vector3(c.point2.x, c.point2.y, c.point2.z)).multiplyScalar(0.5);
   }
   function autoBond(rec, skip){
     let n = 0;
@@ -627,8 +772,8 @@ export function createBuilder(ctx) {
         : cands.findIndex(c => c.rule.type === opts.fit && c.tn.index === nodeIndex);
       g.snap.fitIndex = Math.max(0, want) % cands.length;
     }
-    g.jointTurn = opts.turn || 0;
     const c = g.snap.cands[g.snap.fitIndex];
+    if (opts.turn != null) g.turns[c.rule.type] = opts.turn;
     const pose = candPose(c);
     g.snap.cand = c; g.snap.point = c.tn.pos.clone(); g.snap.normal = c.tn.normal.clone(); g.snap.deg = pose.deg;
     g.pose.pos.copy(pose.pos); g.pose.quat.copy(pose.quat);
@@ -671,6 +816,7 @@ export function createBuilder(ctx) {
     return ok;
   }
   function cutClear(){ cut.rec = null; cut.ok = false; ctx.snipHover(null, null); }
+  function cutReady(){ return !!(cut.rec && cut.ok); }
 
   // ---------- per-frame visuals ----------
   const _ring = new THREE.Vector3();
@@ -711,8 +857,10 @@ export function createBuilder(ctx) {
         col.setXYZ(n, c.r, c.g, c.b); n++;
       }
     } else if (show && g.part.stick && ctx.buildMode){
-      const near = sticksNear(g.pointer.x, g.pointer.y, isTouch() ? 150 : 120).slice(0, 8);
-      for (const { rec } of near){
+      // dots on the stick nearest the pointer (a few on desktop) and the one it is clicked onto
+      const near = sticksNear(g.pointer.x, g.pointer.y, isTouch() ? 90 : 120).slice(0, isTouch() ? 1 : 3).map(o => o.rec);
+      if (g.snap && !near.includes(g.snap.rec)) near.push(g.snap.rec);
+      for (const rec of near){
         const ns = worldNodes(rec);
         const cam = toCamera(rec.currPos).clone();
         const top = ns[0].normal.dot(cam) >= 0 ? 1 : -1;
@@ -750,7 +898,8 @@ export function createBuilder(ctx) {
       angle: c && g.snap.deg != null ? +g.snap.deg.toFixed(2) : null,
       fitIndex: g.snap ? g.snap.fitIndex : null,
       fits: g.snap ? g.snap.cands.length : 0,
-      turn: g.snap ? g.jointTurn : g.freeTurn,
+      turn: g.snap && g.snap.cand ? turnOf(g.snap.cand) : g.freeTurn,
+      free: g.noSnap,
       stand: g.part && g.part.stick ? g.poseMode : null,
       parked: g.parked,
       len: g.tpl && g.tpl.len ? +g.tpl.len.toFixed(5) : null,
@@ -759,15 +908,16 @@ export function createBuilder(ctx) {
   }
   function emit(){
     const s = state();
-    const key = `${s.armed}|${s.joint}|${s.valid}|${s.parked}|${s.stand}|${s.fitIndex}|${!!s.pose}|${s.moving}`;
+    const key = `${s.armed}|${s.joint}|${s.valid}|${s.parked}|${s.stand}|${s.fitIndex}|${!!s.pose}|${s.moving}|${s.free}`;
     if (key === g.lastEmit) return;
     g.lastEmit = key;
     if (ctx.onBuilderChange) ctx.onBuilderChange(s);
   }
 
   const api = {
-    arm, disarm, setPointer, clearPointer, turn, fit, stand, place, pickUp, copyOf, attachTo,
-    worldNodes, frame, state, cutHover, cutCommit, cutClear,
+    arm, disarm, setPointer, clearPointer, turn, flip, fit, stand, place, pickUp, copyOf, attachTo,
+    setNoSnap, parkFree, aimState, restoreAim, sceneChanged, surfaceTouch,
+    worldNodes, frame, state, cutHover, cutCommit, cutClear, cutReady,
     get armed(){ return g.part; }, get moving(){ return !!g.move; },
     get parked(){ return g.parked; }, set parked(v){ g.parked = !!v; emit(); },
     get dragging(){ return g.dragging; }, set dragging(v){ g.dragging = !!v; },
