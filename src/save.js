@@ -44,7 +44,7 @@ export function createSave(ctx) {
       const rec = ctx.spawnStick(d.pos[0], d.pos[1], d.pos[2], 0, {
         len: d.len, ends: d.ends,
         quat: new THREE.Quaternion(d.quat[0], d.quat[1], d.quat[2], d.quat[3]),
-        tint: new THREE.Color(d.tint), rough: d.rough,
+        tint: new THREE.Color(d.tint), rough: d.rough, id: d.id,
       });
       if (rec) byId.set(d.id, rec);
     }

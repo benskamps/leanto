@@ -1,9 +1,10 @@
 # leanto
 
 A tactile popsicle-stick physics sandbox. Real stick dimensions, real gravity, on a
-plain tabletop — grab sticks, raise/rotate them, drop them, stack and topple. The
-soul is **imperfection**: every stick is slightly different and physics (not a grid)
-decides where things land.
+craft table — pick a stick, click it onto another at a real joint, cut sticks into
+pieces, then let gravity test what you made. The soul is **imperfection**: every
+stick is slightly different, every joint lands a hair off true, and physics decides
+whether it stands.
 
 > Working name. Ties to the de-risking test: *can you nudge three sticks into a
 > lean-to and have it feel satisfying?*
@@ -22,60 +23,67 @@ python -m http.server 8123
 
 ## Controls
 
-You start in **BUILD** mode (sticks freeze where you place them). Build a structure,
+You start in **BUILD** mode (parts freeze where you place them). Build something,
 then press **B** to drop into live physics (**RUN**) and watch it stand or fall.
+The **?** button shows the same list, generated from `src/interaction.js`.
 
 | Input | Action |
 |---|---|
-| **Click a stick** | select it and reveal its direct controls |
-| **Drag the stick** | pick up & move — it rests on whatever is under the cursor |
-| **Drag either amber end** | aim / tilt while the opposite end stays pinned |
-| **Drag ↑ above the stick** | lift / lower the stick or glued assembly; scroll while holding remains a shortcut |
-| **Drag the ring** | roll around the stick's long axis |
-| **Release** | it freezes in place (BUILD); in RUN it keeps your hand's momentum and falls freely |
-| **BUILD / RUN** or **B** | toggle **BUILD ⇄ RUN** (RUN eases gravity in over ~1s — no slam) |
-| **Drag empty** | orbit camera · **Shift/middle-drag empty** | pan · **Scroll** | zoom toward the cursor |
-| **1 – 4** | camera angles — ¾ · front · side · top (eased glide, fit to your build) |
-| **F** | frame the build — recentre + refit from your current angle |
-| **+ Stick** or **Space** | spawn a new stick at the last work-surface pointer |
-| **C, arrows, PageUp/Down, [ / ]** | select, move, lift, and roll from the keyboard; hold **R** with arrows to aim |
-| **K** | place an articulated ragdoll; switch to RUN, then grab and throw its limbs |
-| **Escape / Ctrl+Z / Ctrl+Y** | cancel the active gesture exactly / undo / redo the last BUILD action |
-| **Delete** | remove the selected stick (its glue bonds pop; undo brings it all back) |
-| **Backspace** | sweep the table clean · **M** | mute / unmute the clatter |
+| **Tray: Stick / Half stick / Doll** (or **Space** / **Shift+Space** / **K**) | pick a part; its ghost follows the pointer. Pick it again, **Esc**, right-click or **✕ Cancel** to put it away |
+| **Move near a dot** | the ghost clicks onto that attach node (a tick and a ring): **lap**, **butt** or **apex** joint, whichever fits best (blocked fits last, then a foot on the mat, then the ghost's Stand mode) |
+| **Hold Alt** (desktop) | place freely: no clicking onto dots, so a stick can lie beside another |
+| **R** (or **Q/E**, **Shift+scroll**, **⟳ Turn**, a two-finger twist) | turn 15° about the joint — or on the table, away from joints. Each joint type keeps its turn across dots and placements |
+| **T** (desktop) | flip: the same joint pointing the other way (180°) |
+| **V** / **Shift+V** / **Fit** | the other ways it fits at that node: its middle, end or quarter; lap or butt; the other face |
+| **S** / **Stand** | away from joints: lying, standing (a broad face toward you), or leaning 30° |
+| **Click** (desktop) · **lift your finger, then ✓ Place** (phone) · **Enter** | place it. Warm ghost = it fits; grey-red = something is in the way. The part stays armed for the next one |
+| **Click / tap a placed part** | select it: **Move** (Enter; Shift or **Whole** carries its glued piece), **Turn** 15° (R), **Copy** (C), **Cut** (X), **Glue / Unglue** (G), **Delete** |
+| **Cut, then click along the stick** (phone: slide the mark, then **✂ Cut here**) | snip it in two; the guide snaps to ¼ ⅓ ½ ⅔ ¾ (a phone starts it at ½). Pieces get their own nodes |
+| **Right-drag** · **Middle-drag or Shift+right-drag** · **Scroll** | orbit · pan · zoom toward the pointer. Left-drag on the table also orbits while nothing is armed |
+| **Phone: one finger** | moves the ghost (it rides 64 px above your fingertip, on a thin tether), selects, or (on empty table, nothing armed) orbits. **Two fingers**: drag pans, pinch zooms, twist orbits (or turns the ghost); a parked ghost and its joint stay put |
+| **1 – 4** / **View** · **F** | camera angles — ¾ · front · side · top · frame the build |
+| **BUILD / RUN** or **B** | toggle **BUILD ⇄ RUN**; in RUN, grab anything and throw it (the doll can still be placed) |
+| **Ctrl+Z / Ctrl+Y** · **[ / ]** · **arrows** | undo / redo (every placement is one step; a part you are placing stays armed) · step the selection · nudge it 5 mm (Shift: 1 mm) |
+| **Delete** · **Backspace twice** · **M** | delete the selected part · sweep the table · mute |
+| **Ctrl+S / Ctrl+O** · **P / Shift+P** | save / open the table as a file · photo mode / save a picture |
 
-## Design decisions (locked this session)
+## Design decisions (2026-12-04: how you build)
 
-- **Hold model, not snapping.** Sticks are placed by hand; physics decides the
-  resting pose. Snapping was rejected because it destroys the handmade imperfection
-  that *is* the product. (Gentle tip-magnetism is allowed later; grid/angle snapping is not.)
-- **Gravity = the grip metaphor**, not a cursor attractor. You hold the stick; you
-  don't lure it.
-- **LIVE releases conserve intent.** RUN drags happen on a free hand plane; recent
-  linear and angular hand motion transfers to a released stick or ragdoll limb.
-- **BUILD ⇄ RUN with freeze-on-place.** Default is BUILD: a placed stick becomes a
-  static (`Fixed`) body — holds its pose *and stays collidable*, so it's your "third
-  hand" while you prop the next stick. Press **B** for RUN: every stick flips to
-  dynamic with gravity eased in over ~1s (zero-velocity flip, no launch-pop), and the
-  structure stands or falls. (Besiege / Poly Bridge pattern.)
-- **Surface-inference placement.** A moved stick rests on whatever is under the
-  pointer. The lift handle temporarily raises it above that solved pose and shows a
-  translucent rest ghost, so height never becomes guesswork.
-- **The object carries its controls.** Selecting a stick reveals constant-screen-size
-  endpoint, lift, and roll handles. Orientation is still fully free—there is no grid or
-  angle snap—but the player manipulates something visible instead of memorizing an
-  invisible three-axis mouse mode. Right-drag rotation remains only as a temporary
-  compatibility binding.
+- **Click-together joints, with the handmade kept.** Every part declares **attach
+  nodes** in the part registry (`src/parts.js`): a stick has nodes on both broad faces
+  at 0, ¼, ½, ¾ and 1 of its length (between the end-cap centres) and one on each end.
+  Bring the ghost near a node and it clicks on as a **lap** (face on face; 90° by
+  default), a **butt** (an end on a face, or a face on an end), or an **apex** (two ends
+  at an angle; 60° by default, and the free foot settles onto the mat). Turning steps
+  15°. After the snap every placed stick still gets about ±0.5° and ±0.3 mm of jitter
+  and its own tint, so a build reads handmade, not extruded. This replaces the old
+  "no snapping, ever" rule: Ben's verdict was that hand-aiming each stick in 3D was the
+  fight, not the fun.
+- **Joints are glue.** Placing at a node bonds the two parts there (and any other part
+  it really touches at a node), so RUN tests every joint. Placement never moves another
+  part, and each placement is one undo step.
+- **A registry, not special cases.** The tray, the ghost, the nodes and the joint rules
+  all come from `src/parts.js`; a wire, battery or LED is a new entry (and, if it needs
+  one, a new joint rule), not new input code.
+- **The camera never steals a builder gesture.** Right-drag orbits, middle or
+  Shift+right-drag pans, the wheel zooms; on a phone one finger is the builder's and two
+  fingers are the camera's. There are no 3D handles any more.
+- **Phone first.** Lifting your finger parks the ghost; a big ✓ Place, Turn, Fit and
+  Cancel sit beside it, so a placement is precise and never accidental. Targets are at
+  least 44 px.
+- **Gravity = the test, not the tool.** BUILD freezes placed parts (`Fixed` bodies) as
+  your third hand; RUN flips them dynamic with gravity eased in over ~1 s. (Besiege /
+  Poly Bridge pattern.) RUN releases keep your hand's momentum.
 - **Ragdolls stay articulated.** The mannequin uses separate mass-bearing capsule and
   sphere bodies, ball-and-socket shoulders/hips/neck, limited elbow/knee hinges, CCD,
   friction, damping, and self-contact suppression only between adjacent linked parts.
 - **Stack:** Three.js + Rapier (compat/WASM), zero build step.
-- **Glue is phase 2.** When built: wet glue = temporary fixed-joint (repositionable);
-  **dry glue = merge the two sticks into one compound rigid body** (this is what keeps
-  welded structures from jittering apart).
+- **Glue:** wet glue in BUILD is a fixed joint that preserves the pose; dry glue in RUN
+  merges each glued assembly into one compound rigid body (this is what keeps welded
+  structures from jittering apart).
 
 ## What this prototype is testing
 
-Only one question: **is grabbing/placing sticks in 3D with a mouse actually fun, or a
-fight with the controls?** Everything else (pretty wood, sound, glue, infinite supply)
+Only one question: **is building with sticks in 3D, with a mouse or a finger, actually
+fun, or a fight with the controls?** Everything else (pretty wood, sound, glue, infinite supply)
 is downstream of that answer. If the lean-to is satisfying, the toy has legs.

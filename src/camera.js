@@ -45,6 +45,7 @@ export function createCamera(ctx) {
       t0: controls.target.clone(), t1: target.clone() };
   }
   function goto(name){
+    const i = ['hero', 'front', 'side', 'top'].indexOf(name); if (i >= 0) viewAt = i;
     const { c, r } = buildBounds();
     glideTo(_p.copy(VIEWS[name]).multiplyScalar(fitDist(r)).add(c), c);
   }
@@ -74,7 +75,13 @@ export function createCamera(ctx) {
     t.y = Math.min(PAN.yMax, Math.max(0, t.y));
   }
 
+  const ORDER = ['hero', 'front', 'side', 'top'];
+  let viewAt = 0;
+  function cycle(){ viewAt = (viewAt + 1) % ORDER.length; goto(ORDER[viewAt]); return ORDER[viewAt]; }
+
   ctx.camGlide = glideTo;
+  ctx.camCancel = cancelGlide;
+  ctx.camCycle = cycle;
   ctx.camGoto = goto;
   ctx.camFrame = frame;
   ctx.camUpdate = update;

@@ -1,3 +1,92 @@
+## Builder controls: review fixes (2026-12-04, later)
+
+A phone and a desktop review of the click-together joints found one blocker and a handful
+of majors. What changed:
+
+- **Phone: a pinch never loses the fit.** One finger on the table no longer moves the ghost
+  at once; it waits for a 6 px drag or a 90 ms hold. A second finger in that time (or later
+  in the same gesture) puts the parked ghost and its joint back exactly.
+- **Phone: the ghost rides 64 px above the fingertip** (dot search included), on a thin
+  tether, so the thumb never hides what it places.
+- **Phone: the first ghost parks free on a clear patch of the mat**, never clicked onto the
+  starter pile and never blocked.
+- **Catch radius follows the dot spacing**: a dot reaches at most half way to its nearest
+  neighbour on screen (never under 7 px, never over 18 / 28 px). A phone shows dots only on
+  the nearest stick and the one the ghost is on.
+- **Fit ranking**: blocked fits last, then a foot on the mat, then the ghost's Stand mode
+  (lying = a level axis, standing = an upright one), then the face you point at over its
+  twin underneath. No apex on an end that points straight up or down. A joint pose may
+  graze the mat by up to 1.5 mm (a hanging leg a hair long), so a chair gets its legs.
+- **Desktop: hold Alt to place freely** (no snapping; a stick can lie beside another).
+  **T** flips a joint 180°. Each joint type keeps its turn across dots and placements.
+- Standing ghosts turn a broad face to the camera, so fence rails lap along the row.
+- Undo / redo keep a fresh ghost armed and keep stick ids (sticks.js takes a saved id).
+- Glue (the button) needs a real surface gap under 1.2 mm, not a centre-line distance.
+- Enter and Space after a mouse click on the tray now place and pick again (buttons drop
+  focus after a pointer click). A right-drag of 3 px or more, or one held past 250 ms, is
+  an orbit, not a cancel.
+- A free ghost no longer leaps across the table when the pointer skims over the build; free
+  parts stay on (or just off) the cutting mat.
+- Phone Cut parks a mark (starting at ½) and cuts on **✂ Cut here**, like ✓ Place.
+- Layout: the help sheet lives inside `#workbench` with a sticky header (the site's bars no
+  longer cover its close button); short landscape puts the placing bar beside the tray and
+  the daylight slider under Sound / Help; the slider's touch target is 44 px; the B badge
+  hides on touch; the context bar docks above the tray on phones and never covers its part,
+  and ignores the tap that opened it; Stand names what a tap does next.
+- Help shows mouse and keyboard side by side on desktop (with Copy, Delete, Move, nudge,
+  save / open, photo mode) and says click or tap to match the device.
+
+Declined, with reasons, in the review reply: a world-unit cap on the snap radius (Alt and the
+spacing rule cover the side-by-side case without making snapping stingy at the default
+zoom), keeping Cut active after a cut (which piece to keep cutting is ambiguous; the new
+piece is selected and X is one key away), auto-gluing fence crossings that miss by a few mm
+(a new joint kind, not a fix), and a long-press 90° Turn.
+
+## How you build: click-together joints (2026-12-04)
+
+Why: Ben's verdict on the hold-and-aim controls was blunt: "the controls are horrible for a
+builder game. It could become something so cool, like add wires, batteries, small LEDs, make
+your own doll house furniture by splitting up sticks... but the controls, they don't match."
+Dragging a stick, then aiming its amber ends, lifting an arrow and rolling a ring asked the
+player to solve 3D orientation by hand for every stick. Of three directions offered, Ben
+picked **click-together joints** (the Kerbal / Besiege / LEGO-style snap point).
+
+What changed (the world, physics, glue, cut, BUILD/RUN, save, look and sound are kept):
+
+- `src/parts.js` is the part registry and the joint rules. Every part declares attach nodes
+  (a stick: both broad faces at 0, ¼, ½, ¾, 1 between the end-cap centres, plus each end);
+  rules name which node kinds meet: **lap** (face/face, 90° default), **butt** (end/face
+  either way, 0°), **apex** (end/end, 60° default). A wire, battery or LED is a new entry.
+- `src/builder.js` owns the armed part: a bodiless translucent ghost (warm = fits, grey-red =
+  blocked by a shrunk-box clearance query), snapping within 18 px (mouse) / 28 px (touch) of a
+  node with a tick and a ring, Turn in 15° steps, Fit through every valid fit at that node
+  (ranked: clear, then grounded, then the rule's preference), Stand (lying / standing /
+  leaning 30°) and a soft 5 mm grid away from nodes. An apex's free foot settles onto the mat
+  within ±8° of the step. Placing spawns the part, glues it at the joint (and to anything it
+  touches at a node), applies ±0.5° / ±0.3 mm handmade jitter, and is one undo step.
+- Selecting a placed part opens a context bar (Move, Whole, Turn, Copy, Cut, Glue/Unglue,
+  Delete), clamped on screen and clear of the chrome. Move lifts it (or its glued piece)
+  back into the ghost; Cancel restores the exact table. Cut snaps to ¼ ⅓ ½ ⅔ ¾ and centres
+  the kerf on a snapped mark, so halves come out equal.
+- The camera no longer competes: right-drag orbits, middle / Shift+right pans, the wheel
+  zooms (Shift+wheel turns the ghost), left-drag orbits only when nothing is armed. Touches
+  never reach OrbitControls: one finger is the builder's, two fingers pan / pinch / twist.
+  A phone ghost parks when the finger lifts and waits for ✓ Place. A View button cycles 1–4.
+- Removed: `src/handles.js`, the aim / lift / roll gestures, BUILD drag-to-move, the glue and
+  snip tool modes, stamp / D-sweep. RUN keeps grab-and-throw.
+- Help and hints regenerate from `COMMANDS`; first visit says "Pick a stick from the tray,
+  then tap where it goes." Test hooks: `api.pickPart / ghost / nodes / placeAtScreen /
+  attachTo / turn / fit / stand / contextAction / cutAt`, and `render_game_to_text` now
+  carries the ghost and the selection.
+
+Verified in Chromium with Playwright, real pointer and touch events (CDP touch for drags,
+pinch and twist): at 1280×800 (mouse) and 390×844 (isMobile, hasTouch) a lean-to (two
+sticks on the mat meeting at an APEX, a ridge lapped across) and a tiny table (a stick cut
+into quarters with Cut, a top butt-jointed on one leg, three more legs hung under it) were
+built, RUN for 5 s of simulated time, and stood (every stick within 1 mm). Layout checks at
+390×844, 375×812 and 844×390: no overlap between tray, daylight dial, hint, context and
+placing bars; every touch target at least 44 px. Zero console errors.
+
 Original prompt: "The floor is yours." — perform a full assessment and level-up of this mature project with real users.
 
 ## Working notes

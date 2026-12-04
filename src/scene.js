@@ -461,6 +461,9 @@ export function createScene(ctx) {
   ctx.tableMesh = tableMesh;
   ctx.tableBody = tableBody;
   ctx.TABLE = { TW, TD, TT };
+  // the cutting mat's footprint in metres (450 x 320 mm, drawn 30 mm left of and 40 mm
+  // toward you from the table's centre; the phone parks a fresh ghost on it)
+  ctx.MAT = { x0: -0.25, x1: 0.19, z0: -0.115, z1: 0.195 };
   ctx.setDaylight = setDaylight;
   ctx.daylightDial = dialWrap;
 }

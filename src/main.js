@@ -1,5 +1,12 @@
 // main.js — boot, input wiring, and the render/physics loop.
 // All shared state lives on `ctx`; each module hangs its piece on it.
+//
+// How you build (2026-12-04): pick a part from the tray, and its ghost follows the
+// pointer; near another stick it clicks onto an attach node (builder.js, parts.js).
+// Click / ✓ Place puts it down, glued at the joint. A placed part is edited from its
+// context bar. The camera never steals a builder gesture: mouse right-drag orbits,
+// middle or Shift+right-drag pans, the wheel zooms; on a phone one finger is the
+// builder's and two fingers are the camera's.
 
 export async function boot() {
   const THREE = await import('./vendor/three/three.module.min.js');
@@ -20,8 +27,9 @@ export async function boot() {
   const { createMetrics } = await import('./metrics.js');
   const { createCamera }  = await import('./camera.js');
   const { createInteraction } = await import('./interaction.js');
-  const { createHandles } = await import('./handles.js');
+  const { createBuilder } = await import('./builder.js');
   const { createWorkbench } = await import('./workbench.js');
+  const { partByKind } = await import('./parts.js');
 
   const loadingEl = document.getElementById('loading');
   const workbenchEl = document.getElementById('workbench');
@@ -40,33 +48,35 @@ export async function boot() {
   createMetrics(ctx);
   createCamera(ctx);
   createInteraction(ctx);
-  createHandles(ctx);
+  const builder = createBuilder(ctx);
   const workbench = createWorkbench(ctx);
   let cottageScene = null;
   const toggleAudio = () => workbench.setMuted(ctx.toggleMute());
   workbench.setMuted(ctx.isMuted());
-  const { world, eventQueue, camera, renderer, controls, tableMesh,
+  const { world, eventQueue, camera, renderer, controls,
           sticks, stickMeshes, ragdolls, ragdollParts, ragdollMeshes,
           FIXED_DT, MAX_SUBSTEPS } = ctx;
+  const canvas = renderer.domElement;
+
+  // the camera: right-drag orbits, middle-drag pans, Shift+right-drag pans (OrbitControls'
+  // own modifier rule), the wheel zooms. Left-drag on the table also orbits while nothing
+  // is armed. Touches never reach OrbitControls: the touch camera below owns them, so one
+  // finger can belong to the builder and two to the camera.
+  controls.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.ROTATE };
 
   // tiny tween system for the charm layer (bead pop-ins, etc.)
   const tweens = [];
   ctx.addTween = (dur, fn) => tweens.push({ t: 0, dur, fn });
 
-  function setActiveTool(tool){
-    const next = ['hand','glue','snip','stamp'].includes(tool) ? tool : 'hand';
-    const allowed = ctx.buildMode || next === 'hand' ? next : 'hand';
-    ctx.setGlueMode(allowed === 'glue');
-    ctx.setSnipMode(allowed === 'snip');
-    ctx.interaction.setTool(allowed);
-    if (allowed !== 'hand') selectRec(null);
-  }
-
   // survival celebration bookkeeping: snapshot the table at every RUN reveal
   let runWatch = null;                       // { entries:[{rec,p}], elapsed, driftTimer, done }
   const rawSetBuildMode = ctx.setBuildMode;
   ctx.setBuildMode = (on) => {
-    if (!on) setActiveTool('hand');
+    if (!on){                                // nothing half-built rides into RUN
+      if (cutRec) endCut();
+      if (builder.armed && (builder.moving || !builder.armed.runOk)) builder.disarm();
+      selectRec(null);
+    }
     rawSetBuildMode(on);
     ctx.interaction.setWorld(on ? 'build' : 'run');
     if (!on){
@@ -76,53 +86,22 @@ export async function boot() {
                    tall: sticks.some(s => s.currPos.y > 0.03), bonded: ctx.joints.length > 0 };
       ctx.metrics.onRunReveal();      // BUILD->RUN: count it + arm survival watch + one-tap rating
     } else { runWatch = null; ctx.metrics.onBuildReturn(); }
+    refreshContext();
   };
 
   // six sticks set out on the cutting mat like a fresh craft kit: a loose fanned
-  // bundle and a pair already crossed, ready to lean. Fixed layout, so the first
-  // frame (and the card photo) is the same every visit. BUILD is the default mode.
+  // bundle and a pair already crossed. Fixed layout, so the first frame (and the card
+  // photo) is the same every visit. BUILD is the default mode.
   for (const [x, z, yaw] of [[-0.085,0.030,0.30],[-0.080,0.046,0.22],[-0.074,0.062,0.13],[-0.066,0.079,0.03],
                               [0.070,0.020,-0.62],[0.074,0.026,0.66]])
     ctx.spawnStick(x, 0, z, yaw, { rest:true });
 
-  // ---------- pick / hold model ----------
+  // ---------- pointer basics ----------
   const raycaster = new THREE.Raycaster();
   const ndc = new THREE.Vector2();
   const plane = new THREE.Plane(new THREE.Vector3(0,1,0), 0);
   const keys = {};
-  let grabMode = null;                       // 'move' (left-drag) | 'rotate' (right-drag)
-  let lastX = 0, lastY = 0;                   // right-drag rotation deltas
-  let heldGroup = null;                       // [{rec, relPos, relQuat}] — held stick + its glued assembly
-  let liftY = 0;                              // scroll-to-lift: hover height above the solved resting pose
-  const grabOffset = new THREE.Vector3();     // keep the grabbed point under the cursor
-  const heldQuat = new THREE.Quaternion();
-  const targetPos = new THREE.Vector3();
-  const smoothPos = new THREE.Vector3();
-  const SELECT_EMISSIVE = 0x241706;
-  let selectedRec = null;
-  let activePointerId = null;
-  let activeHandle = null;
-  let pendingGrab = null;
-  const orientPlane = new THREE.Plane();
-  const orientPivot = new THREE.Vector3();
-  const orientHit = new THREE.Vector3();
-  const orientDir = new THREE.Vector3();
-  const orientCurrent = new THREE.Vector3();
-  const orientNormal = new THREE.Vector3();
-  const orientDelta = new THREE.Quaternion();
-  let liftStartY = 0, liftStartValue = 0, liftWorldPerPx = 0.001;
-
-  const isSelectable = rec => !!rec && (sticks.includes(rec) || ragdollParts.includes(rec));
-  function idleEmissive(rec){ return rec && rec === selectedRec ? SELECT_EMISSIVE : 0x000000; }
-  function selectRec(rec){
-    if (rec && !isSelectable(rec)) rec = null;
-    const old = selectedRec; selectedRec = rec;
-    if (old && old !== ctx.held && isSelectable(old)) old.mesh.material.emissive.setHex(0x000000);
-    if (rec && rec !== ctx.held) rec.mesh.material.emissive.setHex(SELECT_EMISSIVE);
-    ctx.interaction.select(rec ? rec.id : null);
-    ctx.handles.show(!!rec && !rec.articulated && ctx.interaction.state.tool === 'hand');
-  }
-
+  const isTouchDevice = () => ctx.interaction.state.device === 'touch';
   function setNdc(e){
     ndc.x = (e.clientX/innerWidth)*2 - 1;
     ndc.y = -(e.clientY/innerHeight)*2 + 1;
@@ -133,38 +112,218 @@ export async function boot() {
     return raycaster.ray.intersectPlane(plane, out);
   }
 
-  // surface inference: the held stick (and its whole glued assembly) rests ON whatever is
-  // under the cursor. The cursor IS the position — the ray picks x,z, the drop solver
-  // supplies an orientation-aware height for the group as one rigid whole.
-  const _cands = [];
-  const _heldMeshes = new Set();
-  function cursorSurfacePoint(out){          // where the cursor ray meets the table world (x,z source)
-    raycaster.setFromCamera(ndc, camera);
-    _cands.length = 0;
-    for (const m of stickMeshes) if (!_heldMeshes.has(m)) _cands.push(m);
-    for (const m of ragdollMeshes) if (!_heldMeshes.has(m)) _cands.push(m);
-    _cands.push(tableMesh);
-    const hits = raycaster.intersectObjects(_cands, false);
-    if (hits.length){ out.copy(hits[0].point); return true; }
-    plane.constant = 0;                      // fallback: the bare table plane
-    return !!raycaster.ray.intersectPlane(plane, out);
+  // ---------- selection: outline + glow, and the context bar ----------
+  const SELECT_EMISSIVE = 0x241706;
+  let selectedRec = null;
+  let wholePiece = false;                    // context bar: Move carries the whole glued piece
+  const isSelectable = rec => !!rec && (sticks.includes(rec) || ragdollParts.includes(rec));
+  function idleEmissive(rec){ return rec && rec === selectedRec ? SELECT_EMISSIVE : 0x000000; }
+  const outlineMat = new THREE.LineBasicMaterial({ color:0xffb347, transparent:true, opacity:.95, depthTest:false });
+  const edgeCache = new Map();
+  let outline = null;
+  function setOutline(rec){
+    if (outline){ outline.removeFromParent(); outline = null; }
+    if (!rec || !rec.mesh) return;
+    let eg = edgeCache.get(rec.mesh.geometry.uuid);
+    if (!eg){ eg = new THREE.EdgesGeometry(rec.mesh.geometry, 30); edgeCache.set(rec.mesh.geometry.uuid, eg); }
+    outline = new THREE.LineSegments(eg, outlineMat);
+    outline.renderOrder = 25; outline.raycast = () => {};
+    rec.mesh.add(outline);
   }
-  function solveHeldTarget(out){
-    if (!ctx.buildMode) {
-      if (!cursorOnPlane(smoothPos.y, out)) return false;
-      out.x += grabOffset.x; out.z += grabOffset.z;
-      return true;                              // LIVE is a free hand plane, not a table placement solve
+  function selectRec(rec){
+    if (rec && !isSelectable(rec)) rec = null;
+    const old = selectedRec; selectedRec = rec;
+    if (old !== rec) wholePiece = false;
+    if (old && old !== ctx.held && isSelectable(old)) old.mesh.material.emissive.setHex(0x000000);
+    if (rec && rec !== ctx.held) rec.mesh.material.emissive.setHex(SELECT_EMISSIVE);
+    setOutline(rec && ctx.buildMode ? rec : null);
+    ctx.interaction.select(rec ? rec.id : null);
+    refreshContext();
+  }
+  const bondsOf = rec => ctx.joints.filter(j => j.a === rec || j.b === rec);
+  function contextSpec(){
+    if (cutRec) return isTouchDevice() ? { buttons:['done', 'cutok'], cutReady: builder.cutReady() } : { buttons:['done'] };
+    if (!selectedRec || !ctx.buildMode || builder.armed) return null;
+    if (selectedRec.articulated) return { buttons:['delete'] };
+    const bonded = bondsOf(selectedRec).length > 0;
+    const buttons = ['move', 'turn', 'copy', 'cut', 'glue', 'delete'];
+    if (bonded) buttons.splice(1, 0, 'whole');
+    return { buttons, glueLabel: bonded ? 'Unglue' : 'Glue', whole: wholePiece };
+  }
+  function refreshContext(){ workbench.showContext(contextSpec()); }
+  const _ca = new THREE.Vector3(), _cs = { x:0, y:0 };
+  function contextAnchor(){
+    const rec = cutRec || selectedRec;
+    if (!rec) return null;
+    let x = 0, top = Infinity, bottom = -Infinity, left = Infinity, right = -Infinity, n = 0;
+    const pts = rec.len ? [-.5, 0, .5] : [0];
+    for (const f of pts){
+      _ca.set(1, 0, 0).applyQuaternion(rec.mesh.quaternion).multiplyScalar(f * (rec.len || 0)).add(rec.mesh.position);
+      if (!builder.projectPx(_ca, _cs)) continue;
+      x += _cs.x; n++; top = Math.min(top, _cs.y); bottom = Math.max(bottom, _cs.y);
+      left = Math.min(left, _cs.x); right = Math.max(right, _cs.x);
     }
-    if (!cursorSurfacePoint(out)) return false;
-    out.x += grabOffset.x; out.z += grabOffset.z;   // keep the grabbed point under the cursor
-    out.y = heldGroup ? ctx.solveGroupDropY(out.x, out.z, heldQuat, heldGroup) + liftY
-                      : smoothPos.y;                // compound grab in RUN: wheel nudges height directly
+    if (!n) return null;
+    return { x: x / n, top: top - 10, bottom: bottom + 10, left: left - 10, right: right + 10 };
+  }
+
+  // ---------- the builder hooks: arm / place / cancel ----------
+  let lastCanvasPointer = null;              // where the pointer last was over the table
+  ctx.onBuilderChange = (s) => {
+    ctx.interaction.patch({ armed:s.armed, joint:s.joint, valid:s.valid, parked:s.parked, stand:s.stand, free:s.free,
+      tool: s.armed ? 'place' : cutRec ? 'cut' : 'hand' });
+    refreshContext();
+  };
+  function armAt(kind, opts = {}){
+    const p = !isTouchDevice() && lastCanvasPointer ? lastCanvasPointer
+      : { x: innerWidth / 2, y: innerHeight * 0.52 };
+    const ok = builder.arm(kind, { ...opts, pointer: p });
+    if (ok && isTouchDevice()) parkOnMat();
+    return ok;
+  }
+  // the phone parks a fresh ghost free on the nearest clear patch of mat, between the
+  // hint and the placing bar, never clicked onto the starter pile
+  function parkOnMat(){
+    const r = id => { const el = document.getElementById(id); if (!el || el.hidden) return null;
+      const b = el.getBoundingClientRect(); return b.width ? b : null; };
+    const hint = r('context-hint'), bar = r('place-bar'), tray = r('tray');
+    const minY = (hint ? hint.bottom : 100) + 40;
+    const maxY = Math.min(bar ? bar.top : innerHeight, tray ? tray.top : innerHeight) - 30;
+    if (!builder.parkFree(innerWidth / 2, (minY + maxY) / 2, minY, Math.max(minY + 1, maxY)))
+      builder.parked = true;
+  }
+  function pickPart(kind){
+    const part = partByKind(kind);
+    if (!part) return false;
+    if (builder.armed && builder.armed.kind === kind && !builder.moving){ builder.disarm(); return false; }
+    if (!ctx.buildMode && !part.runOk){ ctx.deny(); return false; }
+    if (cutRec) endCut();
+    selectRec(null);
+    ctx.metrics.onGrab(null);
+    return armAt(kind);
+  }
+  function placeGhost(){
+    const rec = builder.place();
+    if (rec && rec.mesh) ctx.metrics.onRelease(rec);
+    return rec;
+  }
+  function cancelPlacing(){ if (builder.armed){ builder.disarm(); return true; } return false; }
+  // undo / redo while placing: a pending Move goes back, a fresh tray or Copy ghost stays armed
+  function historyStep(redo){
+    if (ctx.held) return;
+    if (builder.moving) cancelPlacing();
+    endCut();
+    if (redo) ctx.redo(); else ctx.undo();
+    builder.sceneChanged();
+    if (selectedRec && !isSelectable(selectedRec)) selectRec(null);
+  }
+
+  // ---------- context actions ----------
+  let cutRec = null;
+  function startCut(rec){
+    if (!ctx.buildMode || !rec || rec.articulated || rec.cured){ ctx.deny(); return false; }
+    builder.disarm();
+    selectRec(null);
+    cutRec = rec;
+    setOutline(rec);
+    ctx.setSnipMode(true);
+    ctx.interaction.patch({ tool:'cut' });
+    if (isTouchDevice()){                    // the phone starts the guide at the half mark
+      const mid = screenOf(rec.currPos);
+      if (mid) builder.cutHover(rec, mid[0], mid[1]);
+    }
+    refreshContext();
+    return true;
+  }
+  function endCut(){
+    if (!cutRec) return;
+    cutRec = null; builder.cutClear(); ctx.setSnipMode(false); setOutline(selectedRec);
+    ctx.interaction.patch({ tool: builder.armed ? 'place' : 'hand' });
+    refreshContext();
+  }
+  function commitCut(x, y){
+    if (!cutRec) return false;
+    if (x == null ? !builder.cutReady() : !builder.cutHover(cutRec, x, y)) { endCut(); return false; }
+    const before = new Set(sticks);
+    const ok = builder.cutCommit();
+    const pieces = sticks.filter(s => !before.has(s));
+    cutRec = null; ctx.setSnipMode(false);
+    ctx.interaction.patch({ tool:'hand' });
+    if (ok && pieces.length) selectRec(pieces[0]); else selectRec(null);
+    return ok;
+  }
+  function toggleGlue(rec){
+    if (!ctx.buildMode || !rec || rec.articulated || rec.cured){ ctx.deny(); return false; }
+    const snap = ctx.snapshotScene();
+    const mine = bondsOf(rec);
+    if (mine.length){
+      for (const j of mine) ctx.removeBond(j);
+      ctx.pushUndoSnapshot(snap); refreshContext(); return 'off';
+    }
+    let n = 0;
+    for (const s of sticks){                  // only parts that really touch (under 1.2 mm apart)
+      if (s === rec || s.cured || !ctx.inContact(rec, s)) continue;
+      if (builder.surfaceTouch(rec, s) && ctx.bondSticks(rec, s, null)) n++;   // the bead goes where glue.js puts it
+    }
+    if (!n){ ctx.deny(); return false; }
+    ctx.pushUndoSnapshot(snap); refreshContext(); return 'on';
+  }
+  function contextAction(name, shift = false){
+    const rec = selectedRec;
+    switch (name){
+      case 'move': {
+        if (!rec || rec.articulated) { ctx.deny(); return false; }
+        const whole = wholePiece || shift;
+        selectRec(null);
+        ctx.metrics.onGrab(rec);
+        const ok = builder.pickUp(rec, whole);
+        if (ok && !isTouchDevice() && lastCanvasPointer) builder.setPointer(lastCanvasPointer.x, lastCanvasPointer.y);
+        return ok;
+      }
+      case 'turn': return turnSelected(shift ? -1 : 1);
+      case 'copy': {
+        if (!rec || rec.articulated) { ctx.deny(); return false; }
+        selectRec(null);
+        const ok = builder.copyOf(rec);
+        if (ok){
+          if (isTouchDevice()) parkOnMat();
+          else if (lastCanvasPointer) builder.setPointer(lastCanvasPointer.x, lastCanvasPointer.y);
+          else builder.setPointer(innerWidth / 2, innerHeight * 0.52);
+        }
+        return ok;
+      }
+      case 'cut': return startCut(rec);
+      case 'glue': return toggleGlue(rec);
+      case 'whole': wholePiece = !wholePiece; refreshContext(); return wholePiece;
+      case 'delete': { const ok = deleteSelected(); if (ok) ctx.clack(); else ctx.deny(); return ok; }
+      case 'done': endCut(); return true;
+      case 'cutok': return commitCut();
+    }
+    return false;
+  }
+  function turnSelected(steps){
+    if (!selectedRec || selectedRec.articulated){ ctx.deny(); return false; }
+    const ok = keyboardTransform({ axis:new THREE.Vector3(0, 1, 0), angle: steps * 15 * Math.PI / 180 });
+    if (ok) ctx.clack(0.3, selectedRec.len); else ctx.deny();
+    return ok;
+  }
+
+  // ---------- RUN: grab & throw (kept from the hold model; BUILD no longer drags) ----------
+  let grabMode = null;
+  let heldGroup = null;                       // [{rec, relPos, relQuat}] — held stick + its glued assembly
+  const grabOffset = new THREE.Vector3();     // keep the grabbed point under the cursor
+  const heldQuat = new THREE.Quaternion();
+  const targetPos = new THREE.Vector3();
+  const smoothPos = new THREE.Vector3();
+  let pendingGrab = null;
+  const _heldMeshes = new Set();
+  function solveHeldTarget(out){             // RUN drags happen on a free hand plane
+    if (!cursorOnPlane(smoothPos.y, out)) return false;
+    out.x += grabOffset.x; out.z += grabOffset.z;
     return true;
   }
 
-  const _mq = new THREE.Quaternion(), _mp = new THREE.Vector3();
-  let grabPoses = null;                       // pre-grab poses of the whole group, for exact cancel
-  let grabSnap = null;                        // pre-grab scene snapshot, for undo/redo history
+  const _mq = new THREE.Quaternion();
   const motionSamples = [];                   // recent root targets, used to preserve throw momentum
   const releaseLinear = new THREE.Vector3(), releaseAngular = new THREE.Vector3();
   const _motionDelta = new THREE.Quaternion(), _motionInv = new THREE.Quaternion();
@@ -223,16 +382,10 @@ export async function boot() {
       history:motionSamples.map(s => ({ t:s.t, pos:s.pos.toArray() })),
     };
   }
-  function grab(rec, mode, hitPoint){
+  function grab(rec, hitPoint){
     ctx.metrics.onGrab(rec);                 // evidence loop: time-to-first-grab + re-grab count
-    ctx.held = rec; grabMode = mode;
-    liftY = 0;                                // each grab starts resting on the surface
+    ctx.held = rec; grabMode = 'move';
     _heldMeshes.clear();
-    grabPoses = ctx.buildMode ? ctx.assemblyOf(rec).map(m => {
-      const t = m.body.translation(), r = m.body.rotation();
-      return { rec: m, pos: new THREE.Vector3(t.x, t.y, t.z), quat: new THREE.Quaternion(r.x, r.y, r.z, r.w) };
-    }) : null;
-    grabSnap = ctx.buildMode ? ctx.snapshotScene() : null;
     motionSamples.length = 0;
 
     if (rec.cured){
@@ -243,7 +396,7 @@ export async function boot() {
       heldQuat.set(r.x, r.y, r.z, r.w);
       smoothPos.set(t.x, t.y, t.z);
       grabOffset.set(0, 0, 0);
-      if (mode === 'move' && hitPoint) grabOffset.set(t.x - hitPoint.x, 0, t.z - hitPoint.z);
+      if (hitPoint) grabOffset.set(t.x - hitPoint.x, 0, t.z - hitPoint.z);
       ctx.heldBody.setBodyType(RAPIER.RigidBodyType.KinematicPositionBased, true);
       for (const s of sticks) if (s.cured && s.cured.body === ctx.heldBody){
         s.mesh.material.emissive.setHex(0x3a2300); _heldMeshes.add(s.mesh);
@@ -252,19 +405,19 @@ export async function boot() {
       return;
     }
 
-    // BUILD (or loose stick in RUN): the stick plus its glued assembly moves as one
+    // a loose stick (or a doll limb) in RUN
     ctx.heldBody = rec.body;
     const t = rec.body.translation(), r = rec.body.rotation();
     heldQuat.set(r.x, r.y, r.z, r.w);
     smoothPos.set(t.x, t.y, t.z);
     grabOffset.set(0, 0, 0);
-    if (mode === 'move' && hitPoint) grabOffset.set(t.x - hitPoint.x, 0, t.z - hitPoint.z); // grabbed point stays under cursor
+    if (hitPoint) grabOffset.set(t.x - hitPoint.x, 0, t.z - hitPoint.z); // grabbed point stays under cursor
     const qInv = heldQuat.clone().invert();
     heldGroup = ctx.assemblyOf(rec).map(m => {
       const mt = m.body.translation(), mr = m.body.rotation();
       const relPos = new THREE.Vector3(mt.x, mt.y, mt.z).sub(smoothPos).applyQuaternion(qInv);
       const relQuat = qInv.clone().multiply(_mq.set(mr.x, mr.y, mr.z, mr.w).clone());
-      m.body.setBodyType(RAPIER.RigidBodyType.KinematicPositionBased, true);  // re-grab works from Fixed too
+      m.body.setBodyType(RAPIER.RigidBodyType.KinematicPositionBased, true);
       m.mesh.material.emissive.setHex(0x3a2300);
       _heldMeshes.add(m.mesh);
       return { rec: m, relPos, relQuat };
@@ -274,27 +427,18 @@ export async function boot() {
 
   function release(commit = true){
     releaseVelocity(commit);
-    if (!commit && grabPoses){
-      for (const g of grabPoses){
-        if (!sticks.includes(g.rec) || g.rec.cured) continue;
-        g.rec.body.setTranslation({ x:g.pos.x, y:g.pos.y, z:g.pos.z }, true);
-        g.rec.body.setRotation({ x:g.quat.x, y:g.quat.y, z:g.quat.z, w:g.quat.w }, true);
-        g.rec.currPos.copy(g.pos); g.rec.prevPos.copy(g.pos);
-        g.rec.currQuat.copy(g.quat); g.rec.prevQuat.copy(g.quat);
-        g.rec.mesh.position.copy(g.pos); g.rec.mesh.quaternion.copy(g.quat);
-      }
-    }
     const rec = ctx.held; ctx.held = null;
-    if (commit) ctx.metrics.onRelease(rec);  // remember it, so an immediate re-grab reads as a correction
+    if (commit) ctx.metrics.onRelease(rec);
     const group = heldGroup; heldGroup = null;
     const body = ctx.heldBody; ctx.heldBody = null;
     _heldMeshes.clear();
-    hoverRec = null; hideGhosts();            // drop the pre-grab highlight + aim ghost as the stick lands
-    ctx.interaction.endGesture(); activeHandle = null; activePointerId = null;
+    hoverRec = null;
+    ctx.interaction.endGesture(); grabMode = null;
+    controls.enabled = true;
     if (group){
       for (const m of group){
         m.rec.mesh.material.emissive.setHex(idleEmissive(m.rec));
-        if (ctx.buildMode){ m.rec.body.setBodyType(RAPIER.RigidBodyType.Fixed, true); continue; } // freeze-on-place
+        if (ctx.buildMode){ m.rec.body.setBodyType(RAPIER.RigidBodyType.Fixed, true); continue; }
         m.rec.body.setBodyType(RAPIER.RigidBodyType.Dynamic, true);
         const relWorld = m.relPos.clone().applyQuaternion(heldQuat);
         const tangential = releaseAngular.clone().cross(relWorld);
@@ -303,16 +447,6 @@ export async function boot() {
         m.rec.body.setAngvel({ x:releaseAngular.x, y:releaseAngular.y, z:releaseAngular.z }, true);
         m.rec.body.wakeUp();
       }
-      if (!rec.articulated) ctx.lastPlaced = rec;        // the stamp tool only copies sticks
-      if (ctx.buildMode && commit) ctx.metrics.onPlace();// a set-down on the BUILD table = a placement
-      if (ctx.buildMode && commit && grabPoses){
-        const t = rec.body.translation(), g0 = grabPoses.find(g => g.rec === rec);
-        if (g0 && (Math.hypot(t.x-g0.pos.x, t.y-g0.pos.y, t.z-g0.pos.z) > 1e-5 ||
-                   Math.abs(rec.currQuat.dot(g0.quat)) < 0.999999)){
-          ctx.pushUndoSnapshot(grabSnap);    // pre-grab table; a no-op move never enters history
-        }
-      }
-      grabPoses = null; grabSnap = null;
       ctx.refreshQueries();
       return;
     }
@@ -325,44 +459,31 @@ export async function boot() {
     ctx.refreshQueries();
   }
 
-  // ---------- pre-grab feedback: hover highlight + generous (screen-space) picking ----------
-  // Thin sticks (2mm) are a fight to grab against their razor collider, and nothing tells you
-  // which stick a click will take. So: (a) raycast the real mesh first — an exact hit wins and
-  // placement stays precise; (b) if the ray misses, take the nearest stick whose centre axis is
-  // within a few pixels of the cursor; (c) softly light whatever a grab would take.
-  const HOVER_EMISSIVE = 0x241606;            // subtle warm glow — dimmer than the held 0x3a2300
-  const PICK_TOL_PX = 12;                      // screen-space slack for near-misses on thin sticks
+  // ---------- picking: exact ray hit, else the nearest thin stick within a few px ----------
+  const HOVER_EMISSIVE = 0x241606;
   let hoverRec = null, lastHoverT = 0;
   const _pa = new THREE.Vector3(), _pb = new THREE.Vector3();
-  const _sa = new THREE.Vector3(), _sb = new THREE.Vector3();
+  const _sa = { x:0, y:0 }, _sb = { x:0, y:0 };
   const _ux2 = new THREE.Vector3();
-
-  function projectPx(vWorld, out){            // world point -> screen px in out.x/out.y (false if behind)
-    out.copy(vWorld).project(camera);
-    if (out.z > 1) return false;              // behind camera / beyond the far plane
-    out.x = (out.x * 0.5 + 0.5) * innerWidth;
-    out.y = (-out.y * 0.5 + 0.5) * innerHeight;
-    return true;
-  }
-  function nearestStick(cx, cy){              // closest stick axis within PICK_TOL_PX of the cursor, else null
-    let best = null, bestD = PICK_TOL_PX, bestT = 0;
+  function nearestStick(cx, cy){
+    let best = null, bestD = isTouchDevice() ? 22 : 12, bestT = 0;
     for (const s of sticks){
       _ux2.set(1, 0, 0).applyQuaternion(s.currQuat);
       _pa.copy(s.currPos).addScaledVector(_ux2,  s.len/2);
       _pb.copy(s.currPos).addScaledVector(_ux2, -s.len/2);
-      if (!projectPx(_pa, _sa) || !projectPx(_pb, _sb)) continue;
+      if (!builder.projectPx(_pa, _sa) || !builder.projectPx(_pb, _sb)) continue;
       const dx = _sb.x - _sa.x, dy = _sb.y - _sa.y, l2 = dx*dx + dy*dy;
-      let t = l2 ? ((cx - _sa.x)*dx + (cy - _sa.y)*dy) / l2 : 0;   // param of the closest point on the segment
+      let t = l2 ? ((cx - _sa.x)*dx + (cy - _sa.y)*dy) / l2 : 0;
       t = Math.max(0, Math.min(1, t));
       const d = Math.hypot(cx - (_sa.x + t*dx), cy - (_sa.y + t*dy));
       if (d < bestD){ bestD = d; best = s; bestT = t; }
     }
     if (!best) return null;
     _ux2.set(1, 0, 0).applyQuaternion(best.currQuat);
-    const point = best.currPos.clone().addScaledVector(_ux2, best.len/2 - bestT*best.len);  // world grab point on the axis
+    const point = best.currPos.clone().addScaledVector(_ux2, best.len/2 - bestT*best.len);
     return { rec: best, point };
   }
-  function pickStick(cx, cy){                 // exact ray hit, else the generous near-miss; the grabbed body stays exact
+  function pickStick(cx, cy){
     ndc.x = (cx/innerWidth)*2 - 1;
     ndc.y = -(cy/innerHeight)*2 + 1;
     raycaster.setFromCamera(ndc, camera);
@@ -373,261 +494,279 @@ export async function boot() {
   function setHover(rec){
     if (rec === hoverRec) return;
     clearHover();
-    if (isSelectable(rec) && rec !== ctx.held && !_heldMeshes.has(rec.mesh)){
+    if (isSelectable(rec) && rec !== ctx.held && rec !== selectedRec && !_heldMeshes.has(rec.mesh)){
       rec.mesh.material.emissive.setHex(HOVER_EMISSIVE);
       hoverRec = rec;
     }
   }
-  function clearHover(){                       // never steal the held/glue glow off a stick, or touch a swept mesh
-    if (hoverRec && hoverRec !== ctx.held && !_heldMeshes.has(hoverRec.mesh)
-        && isSelectable(hoverRec))
+  function clearHover(){
+    if (hoverRec && hoverRec !== ctx.held && !_heldMeshes.has(hoverRec.mesh) && isSelectable(hoverRec))
       hoverRec.mesh.material.emissive.setHex(idleEmissive(hoverRec));
     hoverRec = null;
   }
-  function updateHover(e){
+  function updateHover(x, y){
     const now = performance.now();
-    if (now - lastHoverT < 20) return;        // cap the raycast to ~50 Hz — hover latency is invisible
+    if (now - lastHoverT < 20) return;
     lastHoverT = now;
-    const picked = pickStick(e.clientX, e.clientY);
+    const picked = pickStick(x, y);
     setHover(picked ? picked.rec : null);
   }
 
-  // ---------- aim preview: a faint ghost of where a lifted stick will come to rest ----------
-  // Surface inference already rests a held stick at the cursor; when you SCROLL it up above that
-  // pose, the ghost surfaces the orientation-aware landing the solver has already computed, so you
-  // can line up a lean before letting go. (BUILD only; the RUN compound grab has no solved rest.)
-  const ghostMat = new THREE.MeshBasicMaterial({
-    color: 0xfff2d8, transparent: true, opacity: 0.16, depthWrite: false });
-  const ghostMeshes = [];
-  const _gc = new THREE.Vector3(), _gp = new THREE.Vector3(), _gq = new THREE.Quaternion();
-  function hideGhosts(){ for (const g of ghostMeshes) g.visible = false; }
-  function updateAimPreview(){
-    if (!(ctx.buildMode && heldGroup && liftY > 0.004)){ hideGhosts(); return; }
-    const restY = ctx.solveGroupDropY(smoothPos.x, smoothPos.z, heldQuat, heldGroup);   // rest pose, sans lift
-    _gc.set(smoothPos.x, restY, smoothPos.z);
-    let i = 0;
-    for (const m of heldGroup){
-      let g = ghostMeshes[i];
-      if (!g){
-        g = new THREE.Mesh(m.rec.mesh.geometry, ghostMat);   // share the stick's cached geometry
-        g.castShadow = g.receiveShadow = false; g.renderOrder = 2;
-        ctx.scene.add(g); ghostMeshes[i] = g;
-      } else g.geometry = m.rec.mesh.geometry;
-      _gp.copy(m.relPos).applyQuaternion(heldQuat).add(_gc);
-      _gq.copy(heldQuat).multiply(m.relQuat);
-      g.position.copy(_gp); g.quaternion.copy(_gq); g.visible = true;
-      i++;
+  // ---------- touch camera: two fingers orbit (twist), pan (drag) and zoom (pinch) ----------
+  const _off = new THREE.Vector3(), _sph = new THREE.Spherical();
+  function orbitBy(dAz, dPolar){
+    _off.copy(camera.position).sub(controls.target); _sph.setFromVector3(_off);
+    _sph.theta -= dAz;
+    _sph.phi = THREE.MathUtils.clamp(_sph.phi - dPolar, 0.05, controls.maxPolarAngle);
+    _off.setFromSpherical(_sph); camera.position.copy(controls.target).add(_off); camera.lookAt(controls.target);
+  }
+  function dollyBy(scale){
+    _off.copy(camera.position).sub(controls.target);
+    _off.setLength(THREE.MathUtils.clamp(_off.length() * scale, controls.minDistance, controls.maxDistance));
+    camera.position.copy(controls.target).add(_off);
+  }
+  function panBy(dx, dy){
+    const dist = camera.position.distanceTo(controls.target);
+    const k = 2 * dist * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) / innerHeight;
+    const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
+    const up = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
+    const d = right.multiplyScalar(-dx * k).addScaledVector(up, dy * k);
+    controls.target.add(d); camera.position.add(d);
+  }
+  const touches = new Map();                 // pointerId -> { x, y, x0, y0 }
+  let touchMode = null;                      // 'ghost-wait' | 'ghost' | 'cut' | 'tap' | 'orbit' | 'grab' | 'two' | 'rest'
+  let two = null;                            // { mid, dist, angle, twist }
+  // One finger on the table while a part is armed does not move the ghost at once: it
+  // waits for a real drag (6 px) or a held finger (90 ms). A second finger in that time,
+  // or later in the same gesture, puts the parked ghost (and its joint) back exactly, so
+  // a pinch or twist to look closer never loses the fit you just set.
+  // While dragging, the ghost and its dot search sit TOUCH_LIFT px above the fingertip
+  // (a thin tether shows the link), so the thumb never covers what it is placing.
+  const TOUCH_LIFT = 64;
+  let ghostSaved = null, ghostTimer = 0;
+  const tether = document.createElement('div');
+  tether.id = 'touch-tether'; tether.hidden = true; tether.setAttribute('aria-hidden', 'true');
+  tether.innerHTML = '<span class="tether-line"></span><span class="tether-dot"></span>';
+  workbenchEl.appendChild(tether);
+  const tetherLine = tether.firstChild, tetherDot = tether.lastChild;
+  function liftedPoint(x, y){ return { x, y: Math.max(8, y - TOUCH_LIFT) }; }
+  function showTether(x, y){
+    const p = liftedPoint(x, y), len = y - p.y;
+    tether.hidden = false;
+    tetherLine.style.transform = `translate(${x - 1}px,${p.y}px)`; tetherLine.style.height = `${Math.max(0, len - 10)}px`;
+    tetherDot.style.transform = `translate(${p.x - 6}px,${p.y - 6}px)`;
+  }
+  function hideTether(){ tether.hidden = true; }
+  function ghostFollow(x, y){ const p = liftedPoint(x, y); builder.setPointer(p.x, p.y); showTether(x, y); }
+  function startGhostDrag(){
+    clearTimeout(ghostTimer);
+    if (touchMode !== 'ghost-wait' || touches.size !== 1 || !builder.armed) return;
+    const t = [...touches.values()][0];
+    touchMode = 'ghost'; builder.dragging = true; builder.parked = false;
+    ghostFollow(t.x, t.y);
+  }
+  function restoreGhost(){
+    clearTimeout(ghostTimer);
+    if (ghostSaved) builder.restoreAim(ghostSaved);
+    builder.dragging = false; builder.parked = true; hideTether();
+  }
+  const pair = () => { const [a, b] = [...touches.values()];
+    return { mid:{ x:(a.x + b.x) / 2, y:(a.y + b.y) / 2 }, dist:Math.hypot(b.x - a.x, b.y - a.y),
+             angle:Math.atan2(b.y - a.y, b.x - a.x) }; };
+  function swallow(e){ e.preventDefault(); e.stopImmediatePropagation(); }
+
+  function onTouchDown(e){
+    swallow(e);
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+    touches.set(e.pointerId, { x:e.clientX, y:e.clientY, x0:e.clientX, y0:e.clientY });
+    if (ctx.camCancel) ctx.camCancel();
+    if (touches.size === 1){
+      const x = e.clientX, y = e.clientY;
+      if (builder.armed){
+        touchMode = 'ghost-wait'; ghostSaved = builder.aimState();
+        clearTimeout(ghostTimer); ghostTimer = setTimeout(startGhostDrag, 90);
+      }
+      else if (cutRec){ touchMode = 'cut'; builder.cutHover(cutRec, x, y); refreshContext(); }
+      else if (!ctx.buildMode){
+        const picked = pickStick(x, y);
+        if (picked){
+          touchMode = 'grab';
+          setNdc(e);
+          pendingGrab = { rec:picked.rec, point:picked.point, x, y, pointerId:e.pointerId, pointerType:'touch' };
+        } else touchMode = 'tap';
+      } else touchMode = 'tap';
+      return;
     }
-    for (; i < ghostMeshes.length; i++) ghostMeshes[i].visible = false;
+    if (touches.size === 2){
+      if (touchMode === 'grab' || ctx.held){ touchMode = 'grab'; return; }   // a held part keeps its finger
+      if (touchMode === 'ghost' || touchMode === 'ghost-wait') restoreGhost();
+      touchMode = 'two'; two = { ...pair(), twist:0 };
+    }
+  }
+  function onTouchMove(e){
+    const t = touches.get(e.pointerId);
+    if (!t) return;
+    const px = t.x, py = t.y;
+    t.x = e.clientX; t.y = e.clientY;
+    if (touchMode === 'ghost-wait' && Math.hypot(t.x - t.x0, t.y - t.y0) > 6) startGhostDrag();
+    else if (touchMode === 'ghost') ghostFollow(t.x, t.y);
+    else if (touchMode === 'cut' && cutRec){ builder.cutHover(cutRec, t.x, t.y); refreshContext(); }
+    else if (touchMode === 'tap' && Math.hypot(t.x - t.x0, t.y - t.y0) > 8) touchMode = 'orbit';
+    else if (touchMode === 'orbit'){
+      const h = canvas.clientHeight || innerHeight;
+      orbitBy(2 * Math.PI * (t.x - px) / h, 2 * Math.PI * (t.y - py) / h);
+    } else if (touchMode === 'two' && touches.size >= 2){
+      const now = pair();
+      panBy(now.mid.x - two.mid.x, now.mid.y - two.mid.y);
+      if (two.dist > 10 && now.dist > 10) dollyBy(two.dist / now.dist);
+      let dA = now.angle - two.angle;
+      if (dA > Math.PI) dA -= 2 * Math.PI; if (dA < -Math.PI) dA += 2 * Math.PI;
+      if (builder.armed){                     // a twist turns the ghost, 15° at a time
+        two.twist += dA;
+        const step = 15 * Math.PI / 180;
+        while (two.twist > step){ builder.turn(1); two.twist -= step; }
+        while (two.twist < -step){ builder.turn(-1); two.twist += step; }
+      } else orbitBy(-dA, 0);
+      two.mid = now.mid; two.dist = now.dist; two.angle = now.angle;
+    }
+  }
+  function onTouchUp(e, cancelled){
+    const t = touches.get(e.pointerId);
+    if (!t) return;
+    touches.delete(e.pointerId);
+    try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+    if (touches.size) { if (touchMode === 'two') touchMode = 'rest'; return; }
+    const mode = touchMode; touchMode = null; two = null;
+    clearTimeout(ghostTimer); hideTether();
+    if (mode === 'ghost-wait' && !cancelled && builder.armed){   // a quick tap moves it there
+      const p = liftedPoint(t.x, t.y); builder.setPointer(p.x, p.y);
+    }
+    if (mode === 'ghost' || mode === 'ghost-wait'){
+      if (cancelled) builder.restoreAim(ghostSaved);
+      builder.dragging = false; builder.parked = true; ghostSaved = null; return;
+    }
+    if (mode === 'cut'){                     // the guide stays where the finger lifts: ✓ Cut cuts
+      if (!cancelled && cutRec) builder.cutHover(cutRec, t.x, t.y);
+      refreshContext(); return;
+    }
+    if (mode === 'tap' && !cancelled){
+      if (builder.armed) return;
+      const picked = pickStick(t.x, t.y);
+      if (ctx.buildMode) selectRec(picked ? picked.rec : null);
+    }
   }
 
-  renderer.domElement.addEventListener('pointerdown', (e) => {
-    if (e.button !== 0 && e.button !== 2) return;     // left = move, right = rotate
+  // ---------- mouse ----------
+  let mouseDown = null;                      // { button, x, y, pointerId, swallowed }
+  canvas.addEventListener('pointerdown', (e) => {
+    const dev = e.pointerType === 'touch' ? 'touch' : 'mouse';
+    if (ctx.interaction.state.device !== dev) ctx.interaction.patch({ device: dev });
+    // a tray or bar button clicked a moment ago must not keep the keyboard: Enter and
+    // Space belong to the table again
+    const focused = document.activeElement;
+    if (focused && focused !== document.body && focused.closest && focused.closest('#workbench')) focused.blur();
+    if (e.pointerType === 'touch') { onTouchDown(e); return; }
     setNdc(e);
-    raycaster.setFromCamera(ndc, camera);
-
-    // Selected-stick handles win before tools, stick bodies, or the camera. The target is
-    // captured for the whole gesture so a near-miss cannot turn into an orbit halfway through.
-    const handleHit = e.button === 0 && ctx.interaction.state.tool === 'hand' && selectedRec
-      ? ctx.handles.pick(raycaster) : null;
-    if (handleHit){
-      activeHandle = handleHit; activePointerId = e.pointerId;
-      grab(selectedRec, handleHit.kind === 'end' ? 'orient' : handleHit.kind, null);
-      controls.enabled = false;
-      try { renderer.domElement.setPointerCapture(e.pointerId); } catch (_) {}
-      const gesture = handleHit.kind === 'end' ? 'orient' : handleHit.kind;
-      ctx.interaction.beginGesture(gesture, 'handle', e.pointerType || 'mouse');
-      if (handleHit.kind === 'end'){
-        orientCurrent.set(1,0,0).applyQuaternion(heldQuat).normalize();
-        orientPivot.copy(smoothPos).addScaledVector(orientCurrent, -handleHit.sign * selectedRec.len/2);
-        camera.getWorldDirection(orientNormal);
-        orientPlane.setFromNormalAndCoplanarPoint(orientNormal, orientPivot);
-      } else if (handleHit.kind === 'lift'){
-        liftStartY = e.clientY; liftStartValue = smoothPos.y;
-        const dist = camera.position.distanceTo(smoothPos);
-        liftWorldPerPx = 2 * dist * Math.tan(THREE.MathUtils.degToRad(camera.fov)/2) / innerHeight;
-      } else if (handleHit.kind === 'roll') lastX = e.clientX;
-      e.preventDefault(); e.stopImmediatePropagation();
-      return;
-    }
-
-    if (ctx.snipMode) {                                // SNIP: click a hovered stick to cut it
-      if (e.button === 2) return;
-      const hits = raycaster.intersectObjects(stickMeshes, false);
-      if (!hits.length) return;                        // empty space -> OrbitControls
-      e.preventDefault(); e.stopImmediatePropagation();
-      ctx.snipHover(hits[0].object.userData.rec, hits[0].point);
-      ctx.snip();
-      return;
-    }
-
-    if (ctx.glueMode) {                                // GLUE: click sticks to bond, click a bead to unglue
-      if (e.button === 2) { ctx.clearGlueSel(); return; }
-      const beadHits = raycaster.intersectObjects(ctx.beadMeshes, false);
-      if (beadHits.length){
-        e.preventDefault(); e.stopImmediatePropagation();
-        if (!ctx.buildMode) { ctx.deny(); return; }    // unglue is a BUILD-table action
-        controls.enabled = false;
-        const bond = beadHits[0].object.userData.bond;
-        const snap = ctx.snapshotScene();
-        ctx.removeBond(bond);
-        ctx.pushUndoSnapshot(snap);
-        return;
+    lastCanvasPointer = { x:e.clientX, y:e.clientY };
+    builder.setNoSnap(e.altKey);
+    mouseDown = { button:e.button, x:e.clientX, y:e.clientY, pointerId:e.pointerId, swallowed:false, shift:e.shiftKey,
+                  t:e.timeStamp };
+    if (e.button !== 0) return;               // right / middle: the camera's (OrbitControls)
+    const capture = () => { mouseDown.swallowed = true; swallow(e);
+      try { canvas.setPointerCapture(e.pointerId); } catch (_) {} };
+    if (builder.armed){ builder.setPointer(e.clientX, e.clientY); capture(); return; }  // click places (on release)
+    if (cutRec){ builder.cutHover(cutRec, e.clientX, e.clientY); capture(); return; }
+    if (!ctx.buildMode){                      // RUN: grab anything and throw it
+      const picked = pickStick(e.clientX, e.clientY);
+      if (picked){
+        pendingGrab = { rec:picked.rec, point:picked.point, x:e.clientX, y:e.clientY,
+          pointerId:e.pointerId, pointerType:e.pointerType || 'mouse' };
+        controls.enabled = false; capture();
       }
-      const hits = raycaster.intersectObjects(stickMeshes, false);
-      if (!hits.length) return;                        // empty space -> OrbitControls (orbit/pan)
-      e.preventDefault(); e.stopImmediatePropagation();
-      controls.enabled = false;                        // hold the camera still during a pick
-      ctx.gluePick(hits[0].object.userData.rec, hits[0].point);
-      return;
     }
-
-    const picked = pickStick(e.clientX, e.clientY);    // exact hit, else the nearest thin stick within a few px
-    if (!picked) return;                               // truly empty space -> OrbitControls (orbit/pan)
-    selectRec(picked.rec);
-    if (picked.rec.articulated && ctx.buildMode) {
-      e.preventDefault(); e.stopImmediatePropagation();
-      return;                                          // pose-safe BUILD; limbs become physical handles in RUN
-    }
-    pendingGrab = { rec:picked.rec, mode:e.button === 2 ? 'rotate' : 'move', point:picked.point,
-      x:e.clientX, y:e.clientY, pointerId:e.pointerId, pointerType:e.pointerType || 'mouse' };
-    controls.enabled = false;
-    activePointerId = e.pointerId;
-    try { renderer.domElement.setPointerCapture(e.pointerId); } catch (_) {}
-    e.preventDefault(); e.stopImmediatePropagation();
+    // BUILD with nothing armed: OrbitControls orbits on a drag; a click selects (on release)
   }, true);
-  renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());  // right-drag rotates; suppress menu
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+
   window.addEventListener('pointermove', (e) => {
-    // Remember the last position over the work surface. Moving into the DOM tool rail must
-    // not silently move the placement cursor to the bottom of the table.
-    const overCanvas = e.target === renderer.domElement;
+    if (e.pointerType === 'touch'){ onTouchMove(e); }
+    const overCanvas = e.target === canvas;
+    if (e.pointerType !== 'touch' && overCanvas && !(mouseDown && mouseDown.button !== 0)){
+      lastCanvasPointer = { x:e.clientX, y:e.clientY };
+      builder.setNoSnap(e.altKey);
+      if (builder.armed) builder.setPointer(e.clientX, e.clientY);
+      else if (cutRec) builder.cutHover(cutRec, e.clientX, e.clientY);
+    }
     if (overCanvas || ctx.held || pendingGrab) setNdc(e);
-    if (!overCanvas && !ctx.held && !pendingGrab) return;
     if (pendingGrab && e.pointerId === pendingGrab.pointerId){
-      if (Math.hypot(e.clientX-pendingGrab.x,e.clientY-pendingGrab.y) < 4) return;
+      if (Math.hypot(e.clientX - pendingGrab.x, e.clientY - pendingGrab.y) < 4) return;
       const p = pendingGrab; pendingGrab = null;
-      lastX = e.clientX; lastY = e.clientY;
-      grab(p.rec,p.mode,p.point);
-      ctx.interaction.beginGesture(p.mode === 'rotate' ? 'orient' : 'move','stick',p.pointerType);
+      controls.enabled = false;
+      grab(p.rec, p.point);
+      ctx.interaction.beginGesture('move', 'part', p.pointerType);
     }
-    if (ctx.snipMode && !ctx.held) {        // track the cut line under the cursor
-      raycaster.setFromCamera(ndc, camera);
-      const hits = raycaster.intersectObjects(stickMeshes, false);
-      ctx.snipHover(hits.length ? hits[0].object.userData.rec : null, hits.length ? hits[0].point : null);
-    }
-    if (!ctx.held && !ctx.glueMode && !ctx.snipMode) updateHover(e);   // pre-grab hover highlight
-    else clearHover();                                                 // held or a tool owns the glow
-    if (keys['d'] && ctx.buildMode && !ctx.held) {     // plank-run: hold D + sweep the cursor
-      const p = new THREE.Vector3();
-      if (cursorSurfacePoint(p)) ctx.stampRun(p);
-    }
+    if (e.pointerType !== 'touch' && ctx.buildMode && !builder.armed && !cutRec && !ctx.held && overCanvas && !mouseDown)
+      updateHover(e.clientX, e.clientY);
+    else if (builder.armed || cutRec) clearHover();
     if (!ctx.held) return;
-    if (grabMode === 'orient' && activeHandle){
-      raycaster.setFromCamera(ndc, camera);
-      if (raycaster.ray.intersectPlane(orientPlane, orientHit)){
-        orientDir.copy(orientHit).sub(orientPivot);
-        if (orientDir.lengthSq() > 1e-7){
-          orientDir.normalize();
-          orientCurrent.set(1,0,0).applyQuaternion(heldQuat).normalize();
-          orientDelta.setFromUnitVectors(orientCurrent, orientDir);
-          heldQuat.premultiply(orientDelta).normalize();
-          smoothPos.copy(orientPivot).addScaledVector(orientDir, activeHandle.sign * selectedRec.len/2);
-        }
-      }
-    } else if (grabMode === 'lift' && activeHandle){
-      smoothPos.y = Math.min(.65, Math.max(.002, liftStartValue + (liftStartY-e.clientY)*liftWorldPerPx));
-      if (heldGroup){
-        const rest = ctx.solveGroupDropY(smoothPos.x, smoothPos.z, heldQuat, heldGroup);
-        liftY = Math.max(0, smoothPos.y-rest);
-      }
-    } else if (grabMode === 'roll' && activeHandle){
-      const angle = (e.clientX-lastX)*.015;
-      heldQuat.multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1,0,0), angle)).normalize();
-      lastX = e.clientX;
-    } else if (grabMode === 'rotate') {
-      const k = 0.012;
-      const dq = new THREE.Quaternion()
-        .setFromAxisAngle(new THREE.Vector3(0, 1, 0), (e.clientX - lastX) * k)   // yaw  <- horizontal drag
-        .multiply(new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), (e.clientY - lastY) * k)); // tilt <- vertical drag
-      heldQuat.premultiply(dq);                        // rotate about world axes (free, no snap)
-      lastX = e.clientX; lastY = e.clientY;
-    }
-    if (grabMode === 'move' && solveHeldTarget(_motionTarget))
-      recordHeldMotion(_motionTarget);
+    if (solveHeldTarget(_motionTarget)) recordHeldMotion(_motionTarget);
     else recordHeldMotion();
   });
-  window.addEventListener('pointerup', (e) => {
+  function endPointer(e, cancelled){
+    if (e.pointerType === 'touch') onTouchUp(e, cancelled);
     if (pendingGrab && e.pointerId === pendingGrab.pointerId){
-      pendingGrab = null; activePointerId = null; controls.enabled = true;
-      try { renderer.domElement.releasePointerCapture(e.pointerId); } catch (_) {}
+      pendingGrab = null; controls.enabled = true;
+      try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
       return;
     }
-    if (ctx.held) {
-      release(); controls.enabled = true; grabMode = null;
-      try { renderer.domElement.releasePointerCapture(e.pointerId); } catch (_) {}
+    if (ctx.held){
+      release(!cancelled);
+      try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+      return;
     }
-    else if (ctx.glueMode) { controls.enabled = true; }   // re-enable the camera after a glue pick
-  });
-  window.addEventListener('pointercancel', (e) => {
-    if (pendingGrab && e.pointerId === pendingGrab.pointerId){
-      pendingGrab = null; activePointerId = null; controls.enabled = true; return;
+    if (e.pointerType === 'touch' || !mouseDown || e.pointerId !== mouseDown.pointerId) return;
+    const md = mouseDown; mouseDown = null;
+    if (cancelled) return;
+    const moved = Math.hypot(e.clientX - md.x, e.clientY - md.y) > 5;
+    if (md.button === 0){
+      if (md.swallowed && builder.armed){
+        if (e.target === canvas) builder.setPointer(e.clientX, e.clientY);
+        placeGhost();
+      } else if (md.swallowed && cutRec){
+        if (!moved) commitCut(e.clientX, e.clientY);
+      } else if (!moved && ctx.buildMode && !builder.armed && !cutRec){
+        const picked = pickStick(e.clientX, e.clientY);
+        selectRec(picked ? picked.rec : null);
+      }
+    } else if (md.button === 2 && Math.hypot(e.clientX - md.x, e.clientY - md.y) < 3 &&
+               e.timeStamp - md.t < 250){   // a quick right click (no orbit nudge) puts the part down
+      if (builder.armed) cancelPlacing();
+      else if (cutRec) endCut();
+      else if (selectedRec) selectRec(null);
+    }
+  }
+  window.addEventListener('pointerup', (e) => endPointer(e, false));
+  window.addEventListener('pointercancel', (e) => endPointer(e, true));
+
+  // wheel: zoom (OrbitControls). Shift+wheel turns the armed ghost instead; while a part
+  // is held in RUN the wheel raises or lowers it.
+  let wheelAcc = 0;
+  canvas.addEventListener('wheel', (e) => {
+    if (builder.armed && e.shiftKey){
+      swallow(e);
+      const d = e.deltaY || e.deltaX;          // Shift turns some wheels sideways
+      if (Math.abs(d) >= 50){ builder.turn(Math.sign(d)); wheelAcc = 0; return; }   // one notch, one step
+      wheelAcc += d;                          // trackpads: a step per 100 px of scroll
+      if (Math.abs(wheelAcc) >= 100){ builder.turn(Math.sign(wheelAcc)); wheelAcc = 0; }
+      return;
     }
     if (!ctx.held) return;
-    release(false); controls.enabled = true; grabMode = null;
-    try { renderer.domElement.releasePointerCapture(e.pointerId); } catch (_) {}
-  });
-  // wheel: zoom when idle (OrbitControls) — but while HOLDING, the camera is parked, so the
-  // wheel becomes the y axis: scroll up lifts the held stick/assembly above its solved resting
-  // pose, scroll down settles it back. Surface inference still gives the base height.
-  renderer.domElement.addEventListener('wheel', (e) => {
-    if (!ctx.held) return;                    // idle → OrbitControls zoom
-    e.preventDefault(); e.stopImmediatePropagation();
-    const step = -e.deltaY * 0.00022;
-    if (heldGroup) liftY = Math.min(0.5, Math.max(0, liftY + step));
-    else smoothPos.y = Math.min(0.6, Math.max(0.002, smoothPos.y + step));   // compound grab (RUN)
+    swallow(e);
+    smoothPos.y = Math.min(0.6, Math.max(0.002, smoothPos.y - e.deltaY * 0.00022));
     recordHeldMotion();
   }, { passive: false, capture: true });
 
-  function addStickAtCursor(half = false){
-    const p = new THREE.Vector3();
-    const yaw = Math.random()*Math.PI;
-    const size = half
-      ? { len:ctx.STICK.L*(1+(Math.random()-.5)*.07)/2, ends:['round','square'] } : {};
-    const snap = ctx.buildMode ? ctx.snapshotScene() : null;
-    let spawned = null;
-    if (ctx.buildMode){
-      if (!cursorSurfacePoint(p)) p.set((Math.random()-.5)*.1,0,(Math.random()-.5)*.1);
-      spawned = ctx.spawnStick(p.x,0,p.z,yaw,{ rest:true,...size });
-    } else if (cursorOnPlane(.16,p)) spawned = ctx.spawnStick(p.x,.16,p.z,yaw,size);
-    else spawned = ctx.spawnStick((Math.random()-.5)*.1,.16,(Math.random()-.5)*.1,yaw,size);
-    if (spawned){
-      selectRec(spawned);
-      if (ctx.buildMode) ctx.pushUndoSnapshot(snap);
-    }
-    return spawned;
-  }
-
-  function duplicateAtCursor(){
-    const p = new THREE.Vector3();
-    if (!cursorSurfacePoint(p)) return null;
-    const rec = ctx.stampAt(p);
-    if (rec) selectRec(rec);
-    return rec;
-  }
-
-  function addRagdollAtCursor(){
-    if (!ctx.buildMode) { ctx.deny(); return null; }
-    const p = new THREE.Vector3();
-    if (!cursorSurfacePoint(p)) p.set(0, 0, 0);
-    const snap = ctx.snapshotScene();
-    const doll = ctx.spawnRagdoll(p.x, p.z);
-    if (doll){
-      selectRec(doll.parts.find(part => part.name === 'torso') || doll.parts[0]);
-      ctx.pushUndoSnapshot(snap);
-    }
-    return doll;
-  }
-
+  // ---------- table edits ----------
   function deleteSelected(){
     if (!ctx.buildMode || !selectedRec || selectedRec.cured || ctx.held) return false;
     const snap = ctx.snapshotScene();
@@ -637,20 +776,18 @@ export async function boot() {
     ctx.pushUndoSnapshot(snap);
     return true;
   }
-
   function cycleSelection(dir = 1){
     if (!sticks.length){ selectRec(null); return; }
     const at = selectedRec ? sticks.indexOf(selectedRec) : -1;
     selectRec(sticks[(at + dir + sticks.length) % sticks.length]);
   }
-
   function setFixedPose(rec,pos,quat){
     rec.body.setTranslation({ x:pos.x,y:pos.y,z:pos.z },true);
     rec.body.setRotation({ x:quat.x,y:quat.y,z:quat.z,w:quat.w },true);
     rec.currPos.copy(pos); rec.prevPos.copy(pos); rec.currQuat.copy(quat); rec.prevQuat.copy(quat);
     rec.mesh.position.copy(pos); rec.mesh.quaternion.copy(quat);
   }
-
+  // nudge / turn the selected part's glued piece as a Fixed whole, one undo step
   function keyboardTransform({ delta = null, axis = null, angle = 0 }){
     if (!ctx.buildMode || !selectedRec || selectedRec.cured || selectedRec.articulated) return false;
     const snap = ctx.snapshotScene();
@@ -670,89 +807,84 @@ export async function boot() {
     return true;
   }
 
+  // ---------- keys ----------
+  const typing = e => e.target.closest?.('input, select, textarea, [contenteditable]');
+  const onButton = e => e.target.closest?.('button, input, select, textarea, a[href], [contenteditable]');
   window.addEventListener('keydown', (e) => {
     window.__leanto.lastKey = e.key;
     keys[e.key.toLowerCase()] = true;
-    if (e.target.closest?.('input, select, textarea, [contenteditable]')) return;   // the daylight slider owns its keys
-    if (e.key === 'Escape' && ctx.held){
-      e.preventDefault(); release(false); controls.enabled = true; grabMode = null; return;
+    if (e.key === 'Alt'){ e.preventDefault(); builder.setNoSnap(true); return; }
+    if (typing(e)) return;                   // the daylight slider owns its keys
+    const k = e.key.toLowerCase(), plain = !e.ctrlKey && !e.metaKey && !e.altKey;
+    if (e.key === 'Escape'){
+      if (ctx.held){ e.preventDefault(); release(false); return; }
+      if (cancelPlacing()){ e.preventDefault(); return; }
+      if (cutRec){ e.preventDefault(); endCut(); return; }
+      if (selectedRec){ e.preventDefault(); selectRec(null); return; }
     }
-    if (e.key === 'Escape' && selectedRec){ e.preventDefault(); selectRec(null); return; }
+    if (e.key === 'Enter' && !onButton(e)){
+      if (builder.armed){ e.preventDefault(); placeGhost(); return; }
+      if (selectedRec && !selectedRec.articulated && ctx.buildMode){ e.preventDefault(); contextAction('move', e.shiftKey); return; }
+    }
     if (e.key === 'Delete' && selectedRec && !ctx.held){
+      e.preventDefault(); contextAction('delete'); return;
+    }
+    if (plain && !e.repeat && builder.armed){
+      if (k === 'r' || k === 'e'){ e.preventDefault(); builder.turn(e.shiftKey ? -1 : 1); return; }
+      if (k === 'q'){ e.preventDefault(); builder.turn(-1); return; }
+      if (k === 'v'){ e.preventDefault(); builder.fit(e.shiftKey ? -1 : 1); return; }
+      if (k === 't'){ e.preventDefault(); builder.flip(); return; }
+      if (k === 's'){ e.preventDefault(); builder.stand(); return; }
+    }
+    if (plain && !e.repeat && selectedRec && ctx.buildMode && !builder.armed && !cutRec){
+      if (k === 'r' || k === 'e'){ e.preventDefault(); turnSelected(e.shiftKey ? -1 : 1); return; }
+      if (k === 'q'){ e.preventDefault(); turnSelected(-1); return; }
+      if (k === 'c'){ e.preventDefault(); contextAction('copy'); return; }
+      if (k === 'x'){ e.preventDefault(); contextAction('cut'); return; }
+      if (k === 'g'){ e.preventDefault(); contextAction('glue'); return; }
+    }
+    if (plain && (e.key === '[' || e.key === ']') && !builder.armed){
+      e.preventDefault(); cycleSelection(e.key === '[' ? -1 : 1); return;
+    }
+    if (selectedRec && ctx.buildMode && !ctx.held && e.key.startsWith('Arrow') && !builder.armed){
       e.preventDefault();
-      if (deleteSelected()) ctx.clack();
-      else ctx.deny();                       // deleting is a BUILD-table action
-      return;
-    }
-    if (e.key.toLowerCase() === 'c' && !e.ctrlKey && !e.metaKey && !e.repeat){
-      e.preventDefault(); cycleSelection(e.shiftKey ? -1 : 1); return;
-    }
-    if (selectedRec && ctx.buildMode && !ctx.held){
       const step = e.shiftKey ? .001 : .005;
       const camRight = new THREE.Vector3(1,0,0).applyQuaternion(camera.quaternion); camRight.y = 0; camRight.normalize();
       const camForward = new THREE.Vector3(0,0,-1).applyQuaternion(camera.quaternion); camForward.y = 0; camForward.normalize();
-      let changed = false;
-      if (e.key.startsWith('Arrow')){
-        e.preventDefault();
-        if (keys['r']){
-          const axis = e.key === 'ArrowLeft' || e.key === 'ArrowRight'
-            ? new THREE.Vector3(0,1,0) : camRight;
-          const sign = e.key === 'ArrowLeft' || e.key === 'ArrowDown' ? 1 : -1;
-          changed = keyboardTransform({ axis,angle:sign*(e.shiftKey ? .02 : .07) });
-        } else {
-          const delta = (e.key === 'ArrowLeft' || e.key === 'ArrowRight' ? camRight : camForward)
-            .multiplyScalar((e.key === 'ArrowLeft' || e.key === 'ArrowDown' ? -1 : 1)*step);
-          changed = keyboardTransform({ delta });
-        }
-      } else if (e.key === 'PageUp' || e.key === 'PageDown'){
-        e.preventDefault(); changed = keyboardTransform({ delta:new THREE.Vector3(0,e.key === 'PageUp'?step:-step,0) });
-      } else if (e.key === '[' || e.key === ']'){
-        e.preventDefault();
-        const axis = new THREE.Vector3(1,0,0).applyQuaternion(selectedRec.currQuat);
-        changed = keyboardTransform({ axis,angle:(e.key === '['?1:-1)*(e.shiftKey ? .02 : .07) });
-      }
-      if (changed) return;
+      const delta = (e.key === 'ArrowLeft' || e.key === 'ArrowRight' ? camRight : camForward)
+        .multiplyScalar((e.key === 'ArrowLeft' || e.key === 'ArrowDown' ? -1 : 1)*step);
+      keyboardTransform({ delta });
+      return;
     }
-    // Space on a focused button or slider is that control's own key — let it press the
-    // button rather than also dropping a stick on the table.
-    if (e.code === 'Space' && !e.target.closest?.('button, input, select, textarea, a[href], [contenteditable]')) {
+    // Space on a focused button or slider is that control's own key
+    if (e.code === 'Space' && !onButton(e) && !e.repeat) {
       e.preventDefault();
-      addStickAtCursor(e.shiftKey);
+      pickPart(e.shiftKey ? 'half' : 'stick');
     }
-    if (e.key.toLowerCase() === 'k' && !e.repeat && !e.ctrlKey && !e.metaKey)
-      addRagdollAtCursor();
-    if (e.key.toLowerCase() === 'd' && !e.repeat && !ctx.held && !e.ctrlKey && !e.metaKey) {
-      const p = new THREE.Vector3();          // stamp a copy of the last-placed stick
-      if (cursorSurfacePoint(p)) ctx.stampAt(p);
-      ctx.setStampRun(true);
-      ctx.interaction.setTool('stamp');
-    }
-    if ((e.key === 'z' || e.key === 'Z') && (e.ctrlKey || e.metaKey)) {
-      e.preventDefault();                     // undoing mid-hold would yank the stick from your hand
-      if (!ctx.held) { if (e.shiftKey) ctx.redo(); else ctx.undo(); }
-    }
-    if ((e.key === 'y' || e.key === 'Y') && (e.ctrlKey || e.metaKey)) {
+    if (k === 'k' && !e.repeat && plain) pickPart('doll');
+    if (k === 'z' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
-      if (!ctx.held) ctx.redo();
+      historyStep(e.shiftKey);
     }
-    if ((e.key === 's' || e.key === 'S') && (e.ctrlKey || e.metaKey)) { e.preventDefault(); ctx.downloadScene(); return; }
-    if ((e.key === 'o' || e.key === 'O') && (e.ctrlKey || e.metaKey)) { e.preventDefault(); ctx.openScenePicker(); return; }
-    if (e.key.toLowerCase() === 'm') toggleAudio();
-    if (e.key.toLowerCase() === 'b' && !e.repeat) {
-      if (ctx.held) { release(); controls.enabled = true; grabMode = null; }  // set it down before the reveal
+    if (k === 'y' && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      historyStep(true);
+    }
+    if (k === 's' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); ctx.downloadScene(); return; }
+    if (k === 'o' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); ctx.openScenePicker(); return; }
+    if (k === 'm' && plain) toggleAudio();
+    if (k === 'b' && !e.repeat && plain) {
+      if (ctx.held) release();
       ctx.setBuildMode(!ctx.buildMode);
     }
-    if (!ctx.held && !e.ctrlKey && !e.metaKey) {   // camera rig: canned angles + frame-the-build
+    if (!ctx.held && plain) {                 // camera rig: canned angles + frame-the-build
       if (e.key === '1') ctx.camGoto('hero');
       if (e.key === '2') ctx.camGoto('front');
       if (e.key === '3') ctx.camGoto('side');
       if (e.key === '4') ctx.camGoto('top');
-      if (e.key.toLowerCase() === 'f' && !e.repeat) ctx.camFrame();
+      if (k === 'f' && !e.repeat) ctx.camFrame();
     }
-    if (e.key.toLowerCase() === 'g' && !e.repeat) setActiveTool(ctx.interaction.state.tool === 'glue' ? 'hand' : 'glue');
-    if (e.key.toLowerCase() === 's' && !e.repeat && !e.ctrlKey && !e.metaKey)
-      setActiveTool(ctx.interaction.state.tool === 'snip' ? 'hand' : 'snip');
-    if (e.key.toLowerCase() === 'p' && !e.repeat && !e.ctrlKey && !e.metaKey) {
+    if (k === 'p' && !e.repeat && plain) {
       if (e.shiftKey){                        // Shift+P: save a clean PNG of the current view
         renderer.render(ctx.scene, camera);
         const a = document.createElement('a');
@@ -765,7 +897,8 @@ export async function boot() {
       e.preventDefault();
       if (performance.now() < sweepArmedUntil){
         sweepArmedUntil = 0;
-        if (ctx.held) { release(); controls.enabled = true; grabMode = null; }
+        if (ctx.held) release();
+        cancelPlacing(); endCut(); selectRec(null);
         if (ctx.clearUndo) ctx.clearUndo();
         ctx.sweep();
       } else sweepArmedUntil = performance.now() + 2000;
@@ -774,29 +907,29 @@ export async function boot() {
   let sweepArmedUntil = 0;
   window.addEventListener('keyup', (e) => {
     keys[e.key.toLowerCase()] = false;
-    if (e.key.toLowerCase() === 'd') { ctx.setStampRun(false); setActiveTool('hand'); }
+    if (e.key === 'Alt'){ e.preventDefault(); builder.setNoSnap(false); }
   });
+  window.addEventListener('blur', () => builder.setNoSnap(false));
 
   workbench.bind({
     toggleMode(){
-      if (ctx.held){ release(); controls.enabled = true; grabMode = null; }
+      if (ctx.held) release();
       ctx.setBuildMode(!ctx.buildMode);
     },
-    undo(){ ctx.undo(); },
-    redo(){ ctx.redo(); },
+    undo(){ historyStep(false); },
+    redo(){ historyStep(true); },
     toggleSound(){ toggleAudio(); },
-    addStick(){ addStickAtCursor(false); },
-    addRagdoll(){ addRagdollAtCursor(); },
-    setTool(tool){
-      if (tool === 'stamp'){
-        setActiveTool('stamp');
-        duplicateAtCursor();
-        setActiveTool('hand');
-      } else setActiveTool(tool);
-    },
+    view(){ ctx.camCycle(); },
+    pickPart,
+    place(){ placeGhost(); },
+    turn(steps){ builder.turn(steps); },
+    fit(dir){ builder.fit(dir); },
+    stand(){ builder.stand(); },
+    cancel(){ cancelPlacing(); },
+    context(name, e){ contextAction(name, !!(e && e.shiftKey)); },
     loadCottage(){
       if (!cottageScene) return;
-      try { selectRec(null); ctx.loadScene(cottageScene); workbench.setHelp(false); }
+      try { cancelPlacing(); endCut(); selectRec(null); ctx.loadScene(cottageScene); workbench.setHelp(false); }
       catch (_) { ctx.deny(); }
     },
   });
@@ -811,13 +944,12 @@ export async function boot() {
   }
   ctx.setPhotoMode = setPhotoMode;
 
-  function applyHeldRotation(){
+  function applyHeldRotation(){              // RUN: Q/E/Z/X spin what you hold, a quiet secondary control
     const s = 0.045, dq = new THREE.Quaternion(), ax = new THREE.Vector3();
     const add = (x,y,z,sign) => dq.multiply(new THREE.Quaternion().setFromAxisAngle(ax.set(x,y,z), s*sign));
     if (keys['q']) add(0,1,0, 1); if (keys['e']) add(0,1,0,-1);
-    if (keys['r']) add(1,0,0, 1); if (keys['f']) add(1,0,0,-1);
     if (keys['z']) add(0,0,1, 1); if (keys['x']) add(0,0,1,-1);
-    heldQuat.premultiply(dq);                 // rotate about world axes
+    heldQuat.premultiply(dq);
   }
 
   // ---------- loop ----------
@@ -826,6 +958,7 @@ export async function boot() {
   let acc = 0, last = performance.now();
   const _kp = new THREE.Vector3(), _kq = new THREE.Quaternion();
   const _cp = new THREE.Vector3(), _cq = new THREE.Quaternion();
+  const _camP = new THREE.Vector3(), _camQ = new THREE.Quaternion();
 
   function stepOnce(){
     if (ctx.heldBody) {
@@ -884,14 +1017,11 @@ export async function boot() {
     const frameDt = Math.min(0.1, (now - last)/1000); last = now;
 
     if (ctx.held) {
-      applyHeldRotation();                              // keys remain a quiet secondary control (Z/X roll, etc.)
+      applyHeldRotation();
       if (grabMode === 'move' && solveHeldTarget(targetPos)) smoothPos.lerp(targetPos, 0.4);
-      else if (ctx.buildMode && grabMode === 'rotate' && heldGroup) // BUILD pose stays above the table
-        smoothPos.y = ctx.solveGroupDropY(smoothPos.x, smoothPos.z, heldQuat, heldGroup) + liftY;
     }
-    if (ctx.held && (keys['q'] || keys['e'] || keys['r'] || keys['f'] || keys['z'] || keys['x']))
+    if (ctx.held && (keys['q'] || keys['e'] || keys['z'] || keys['x']))
       recordHeldMotion();
-    updateAimPreview();                                 // faint ghost of the resting pose while a lifted stick is held
 
     const stableBuild = ctx.buildMode && !ctx.held && ctx.runRamp < 0;
     if (stableBuild) acc = 0;
@@ -910,11 +1040,7 @@ export async function boot() {
     }
     ctx.renderRagdolls(alpha);
     if (selectedRec && !isSelectable(selectedRec)) selectRec(null);
-    if (selectedRec && !selectedRec.articulated && ctx.interaction.state.tool === 'hand'){
-      const hp = ctx.held === selectedRec ? smoothPos : selectedRec.mesh.position;
-      const hq = ctx.held === selectedRec ? heldQuat : selectedRec.mesh.quaternion;
-      ctx.handles.update(selectedRec, hp, hq, camera);
-    } else ctx.handles.show(false);
+    if (cutRec && !sticks.includes(cutRec)) endCut();
 
     // charm layer: motes drift, confetti falls, light swells
     ctx.charmUpdate(frameDt);
@@ -951,6 +1077,14 @@ export async function boot() {
 
     ctx.camUpdate(frameDt);                             // camera glides + tabletop pan clamp
     controls.update();
+    // the camera moved under a following ghost: re-aim it at the same screen point
+    if (!camera.position.equals(_camP) || !camera.quaternion.equals(_camQ)){
+      _camP.copy(camera.position); _camQ.copy(camera.quaternion);
+      if (builder.armed && !builder.parked && builder.pointer.has)
+        builder.setPointer(builder.pointer.x, builder.pointer.y);
+    }
+    builder.frame(frameDt);                             // ghost, joint ring, node dots, cut marks
+    if (cutRec || (selectedRec && ctx.buildMode && !builder.armed)) workbench.placeContext(contextAnchor());
     renderer.render(ctx.scene, camera);
     window.__leanto.frames++;
     if (sticks.length) {
@@ -965,6 +1099,7 @@ export async function boot() {
 
   // ---------- the friendly scripting api (authoring, showcases, headless gates) ----------
   const byId = (id) => sticks.find(s => s.id === id);
+  const screenOf = (v) => { const p = { x:0, y:0 }; return builder.projectPx(v, p) ? [Math.round(p.x), Math.round(p.y)] : null; };
   window.__leanto.api = {
     // spawn a stick from a plain descriptor; returns its id.
     // d: { x,y,z, yaw, len, ends:[L,R], quat:[x,y,z,w], tint:'#hex', rough, rest }
@@ -1006,24 +1141,54 @@ export async function boot() {
       const ok = ctx.snip(); ctx.setSnipMode(false);
       return ok;
     },
-    setMode(build){ ctx.setBuildMode(!!build); },
-    sweep(){ ctx.sweep(); },
-    undo(){ ctx.undo(); return ctx.historyDepth(); },
-    redo(){ ctx.redo(); return ctx.historyDepth(); },
+    setMode(build){ if (ctx.held) release(); ctx.setBuildMode(!!build); },
+    sweep(){ cancelPlacing(); endCut(); selectRec(null); ctx.sweep(); },
+    undo(){ historyStep(false); return ctx.historyDepth(); },
+    redo(){ historyStep(true); return ctx.historyDepth(); },
     history(){ return ctx.historyDepth(); },
     select(id){
       const rec = byId(id) || ragdollParts.find(part => part.id === id);
-      if (!rec) return false; selectRec(rec); return true;
+      if (!rec) return false; builder.disarm(); endCut(); selectRec(rec); return true;
     },
+    selected(){ return selectedRec ? selectedRec.id : null; },
     removeSelected(){ return deleteSelected(); },   // Delete-key path, scriptable for tests
+    // ---- the builder (click-together joints) ----
+    pickPart(kind){ return pickPart(kind); },        // arm a tray part; picking it again disarms
+    cancel(){ return cancelPlacing(); },
+    ghost(){ return builder.state(); },
+    nodes(id){                                       // world attach nodes of a stick, with screen px
+      const rec = byId(id); if (!rec) return null;
+      return builder.worldNodes(rec).map(n => ({ index:n.index, kind:n.kind, t:n.t, face:n.face ?? null, end:n.end ?? null,
+        pos:n.pos.toArray().map(v => +v.toFixed(5)), normal:n.normal.toArray().map(v => +v.toFixed(4)),
+        screen:screenOf(n.pos) }));
+    },
+    placeAtScreen(x, y){
+      if (!builder.armed) return null;
+      builder.setPointer(x, y);
+      const rec = placeGhost();
+      return rec ? (rec.id ?? null) : null;
+    },
+    attachTo(id, nodeIndex, opts = {}){ return builder.attachTo(byId(id), nodeIndex, opts); },
+    turn(steps = 1){ return builder.armed ? builder.turn(steps) : turnSelected(steps); },
+    fit(next = 1){ return builder.fit(next === false || next < 0 ? -1 : 1); },
+    stand(on){ return builder.stand(on === undefined ? undefined : on); },
+    placeGhost(){ const rec = placeGhost(); return rec ? (rec.id ?? null) : null; },
+    contextAction(name, shift){ return contextAction(name, !!shift); },
+    context(){ return contextSpec(); },
+    cutAt(fraction){                                 // Cut guide at a fraction of the cutting stick
+      if (!cutRec) return false;
+      const ax = new THREE.Vector3(1,0,0).applyQuaternion(cutRec.currQuat).multiplyScalar((fraction - .5) * cutRec.len).add(cutRec.currPos);
+      const s = screenOf(ax); if (!s) return false;
+      return commitCut(s[0], s[1]);
+    },
     save(){ return ctx.serialize(); },
-    load(json){ return ctx.loadScene(json); },
+    load(json){ cancelPlacing(); endCut(); selectRec(null); return ctx.loadScene(json); },
     testScene(){ return ctx.testScene(); },        // the seeded lean-to as plain JSON
-    loadTest(){ return ctx.loadTestScene(); },      // load the seeded lean-to (reproducible)
+    loadTest(){ cancelPlacing(); endCut(); selectRec(null); return ctx.loadTestScene(); },
     metrics(){ return ctx.metrics.snapshot(); },    // read the local session evidence
     rate(v){ return ctx.metrics.rate(v); },         // record a 👍/👎 feel rating ('up'|'down')
     stress(count = 300){                            // deterministic loose-stick perf scene
-      ctx.setBuildMode(true); selectRec(null); ctx.sweep();
+      ctx.setBuildMode(true); cancelPlacing(); selectRec(null); ctx.sweep();
       const total = Math.min(ctx.MAX_STICKS, Math.max(1, count|0));
       for (let i=0;i<total;i++){
         const x=-.52+(i%20)*.055, z=-.34+(Math.floor(i/20)%15)*.048, y=.002+(i%3)*.003;
@@ -1064,15 +1229,16 @@ export async function boot() {
     world:ctx.buildMode ? 'build' : 'run',
     tool:ctx.interaction.state.tool,
     gesture:ctx.interaction.state.gesture,
+    device:ctx.interaction.state.device,
+    ghost:builder.state(),
+    selection:{ id:selectedRec ? selectedRec.id : null, context:contextSpec(), cutting:cutRec ? cutRec.id : null },
     selectedId:selectedRec ? selectedRec.id : null,
-    sticks:sticks.slice(0,30).map(s => {
-      const screen = s.currPos.clone().project(camera);
-      return { id:s.id,
-        pos:[+s.currPos.x.toFixed(3),+s.currPos.y.toFixed(3),+s.currPos.z.toFixed(3)],
-        quat:[+s.currQuat.x.toFixed(3),+s.currQuat.y.toFixed(3),+s.currQuat.z.toFixed(3),+s.currQuat.w.toFixed(3)],
-        screen:[Math.round((screen.x*.5+.5)*innerWidth),Math.round((-screen.y*.5+.5)*innerHeight)],
-        selected:s === selectedRec };
-    }),
+    sticks:sticks.slice(0,30).map(s => ({ id:s.id,
+      len:+s.len.toFixed(4),
+      pos:[+s.currPos.x.toFixed(3),+s.currPos.y.toFixed(3),+s.currPos.z.toFixed(3)],
+      quat:[+s.currQuat.x.toFixed(3),+s.currQuat.y.toFixed(3),+s.currQuat.z.toFixed(3),+s.currQuat.w.toFixed(3)],
+      screen:screenOf(s.currPos),
+      selected:s === selectedRec })),
     stickCount:sticks.length,
     bonds:ctx.joints.length,
     ragdolls:ragdolls.map(doll => {
@@ -1084,13 +1250,6 @@ export async function boot() {
         awake:!ctx.buildMode && doll.parts.some(part => !part.body.isSleeping()) };
     }),
     metrics:ctx.metrics.snapshot(),
-    handles:selectedRec && !selectedRec.articulated ? Object.fromEntries([
-      ['endNeg',ctx.handles.endNeg],['endPos',ctx.handles.endPos],
-      ['lift',ctx.handles.lift],['roll',ctx.handles.roll],
-    ].map(([name,obj]) => {
-      const p = obj.position.clone().project(camera);
-      return [name,[Math.round((p.x*.5+.5)*innerWidth),Math.round((-p.y*.5+.5)*innerHeight)]];
-    })) : null,
     camera:{ pos:camera.position.toArray().map(v=>+v.toFixed(3)),
       target:controls.target.toArray().map(v=>+v.toFixed(3)) },
   });
@@ -1131,10 +1290,11 @@ export async function boot() {
   // lightweight on-screen status
   setInterval(() => {
     const mode = ctx.buildMode ? 'BUILD · frozen' : 'live';
-    const glue = ctx.glueMode ? (ctx.glueArmed() ? ' · GLUE: pick 2nd stick or a bead' : ' · GLUE: pick a stick or a bead') : '';
-    const snip = ctx.snipMode ? ' · SNIP: click a stick to cut' : '';
+    const g = builder.state();
+    const placing = g.armed ? ` · placing ${g.armed}${g.joint ? ` (${g.joint})` : ''}` : '';
+    const cutting = cutRec ? ' · CUT: choose where' : '';
     const sweepHint = performance.now() < sweepArmedUntil ? ' · BACKSPACE AGAIN TO SWEEP' : '';
     const dolls = ragdolls.length ? ` · ${ragdolls.length} doll${ragdolls.length === 1 ? '' : 's'}` : '';
-    workbench.setStatus(`${sticks.length} sticks${dolls} · ${ctx.joints.length} glued · ${ctx.held ? 'holding' : mode}${glue}${snip}${sweepHint}`);
+    workbench.setStatus(`${sticks.length} sticks${dolls} · ${ctx.joints.length} glued · ${ctx.held ? 'holding' : mode}${placing}${cutting}${sweepHint}`);
   }, 200);
 }

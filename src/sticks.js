@@ -113,7 +113,7 @@ export function createSticks(ctx) {
     return body;
   }
 
-  // opts: { rest, len, ends:[L,R], quat, tint, rough } — explicit values override the
+  // opts: { rest, len, ends:[L,R], quat, tint, rough, id } — explicit values override the
   // hand-jitter defaults (snip pieces, half-sticks, and save/load all spawn explicitly)
   function spawnStick(x, y, z, yaw, opts) {
     opts = opts || {};
@@ -131,7 +131,12 @@ export function createSticks(ctx) {
       0.60 + (Math.random()-0.5)*0.13
     );
     const rough = opts.rough != null ? opts.rough : 0.66 + Math.random()*0.16;
-    const grain = grains[nextId % grains.length];
+    // a restored stick (undo, redo, Move → Cancel, a loaded file) keeps its saved id
+    let id = nextId++;
+    if (opts.id != null && Number.isInteger(opts.id) && !sticks.some(s => s.id === opts.id)){
+      id = opts.id; nextId--; nextId = Math.max(nextId, id + 1);
+    }
+    const grain = grains[id % grains.length];
     const mat = new THREE.MeshStandardMaterial({
       map: grain.map, bumpMap: grain.bump, bumpScale: 0.6, color: tint, roughness: rough, metalness: 0,
       emissive: 0x000000, envMapIntensity: 0.7
@@ -145,7 +150,7 @@ export function createSticks(ctx) {
     const pos = new THREE.Vector3(x, y, z);
     const body = makeStickBody(halfExtents, pos, q, {});
 
-    const rec = { id: nextId++, mesh, body, cured: null, len, ends, tint, rough,
+    const rec = { id, mesh, body, cured: null, len, ends, tint, rough,
       halfExtents,
       cuboid: new RAPIER.Cuboid(hx, hy, hz),                                       // reused by the drop solver
       prevPos: pos.clone(), currPos: pos.clone(),                                  // physics pose pair
@@ -220,6 +225,7 @@ export function createSticks(ctx) {
   ctx.stickMeshes = stickMeshes;
   ctx.spawnStick = spawnStick;
   ctx.makeStickBody = makeStickBody;
+  ctx.stickGeometry = makeStickGeometry;     // the builder's ghost shares the cached geometry
   ctx.removeStick = removeStick;
   ctx.sweep = sweep;
   ctx.setBuildMode = setBuildMode;

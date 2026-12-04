@@ -40,6 +40,20 @@ export function createAudio(ctx) {
     } catch (_) {}
   }
 
+  function tick(){                            // a joint clicking into place under the ghost
+    if (muted) return;
+    try {
+      const a = ac();
+      const o = a.createOscillator(), g = a.createGain();
+      o.type = 'triangle'; o.frequency.value = 1150 + Math.random() * 120;
+      g.gain.setValueAtTime(0.0001, a.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.022, a.currentTime + 0.002);
+      g.gain.exponentialRampToValueAtTime(0.0001, a.currentTime + 0.03);
+      o.connect(g).connect(lowpass);
+      o.start(); o.stop(a.currentTime + 0.04);
+    } catch (_) {}
+  }
+
   function squish(){                          // wet glue going on
     if (muted) return;
     try {
@@ -106,6 +120,7 @@ export function createAudio(ctx) {
 
   ctx.clack = clack;
   ctx.squish = squish;
+  ctx.tick = tick;
   ctx.pop = pop;
   ctx.deny = deny;
   ctx.chime = chime;
