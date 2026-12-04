@@ -57,6 +57,10 @@
   button:focus-visible { outline:2px solid var(--amber); outline-offset:2px; }
   canvas { display:block; touch-action:none; }
   #workbench { position:fixed; inset:0; z-index:8; pointer-events:none; animation:reveal 360ms var(--settle); }
+  /* inside a host page's bars (src/boot.js measures them): clear of the real footer height,
+     and the loading screen clear of both bars */
+  :root[data-host-bars] #workbench { bottom:var(--host-bottom,0px); }
+  :root[data-host-bars] #loading { top:var(--host-top,0px); bottom:var(--host-bottom,0px); }
   @keyframes reveal { from { opacity:0; } to { opacity:1; } }
   .sprite { position:absolute; width:0; height:0; overflow:hidden; }
   .ico { width:22px; height:22px; flex:none; fill:none; stroke:currentColor; stroke-width:1.85;
@@ -76,9 +80,10 @@
     box-shadow:0 1px 1px rgba(0,0,0,.35); }
   .brand h1 { margin:0; font:700 25px/1 var(--f-display); letter-spacing:.005em; }
   .brand p { margin:4px 0 0; font:500 18px/1 var(--f-hand); color:rgba(63,44,26,.8); }
-  #status { margin-top:8px; padding-top:6px; max-width:230px; border-top:1px dashed rgba(63,44,26,.35);
+  #status { margin-top:8px; padding-top:6px; white-space:nowrap; border-top:1px dashed rgba(63,44,26,.35);
     font:11px/1.35 var(--f-mono); color:var(--label); }
   #status b { color:var(--ink); font-weight:700; }
+  #status .sweep { display:block; margin-top:3px; color:var(--rust); font-weight:700; }
   #status .led { display:inline-block; width:6px; height:6px; margin-left:6px; border-radius:50%; vertical-align:1px;
     background:var(--amber); box-shadow:0 0 0 3px rgba(185,120,47,.22); }
   [data-world="run"] #status .led { background:var(--rust); box-shadow:0 0 0 3px rgba(139,61,41,.22); }
@@ -107,8 +112,8 @@
   [data-world="run"] .mode-thumb { transform:translateX(100%);
     background:linear-gradient(var(--rust-hi),var(--rust) 60%,var(--rust-lo));
     box-shadow:inset 0 1px 0 rgba(255,210,180,.3), inset 0 -3px 0 var(--rust-lo), 0 3px 6px rgba(0,0,0,.35), 0 0 14px rgba(217,120,60,.45); }
-  .mode-key { position:absolute; left:calc(100% + 10px); top:11px; width:22px; height:22px; display:grid; place-items:center;
-    border-radius:5px; color:var(--kraft-ink); font:700 10.5px/1 var(--f-mono);
+  .mode-key { position:absolute; right:-7px; bottom:-7px; z-index:2; width:19px; height:19px; display:grid; place-items:center;
+    border-radius:5px; color:var(--kraft-ink); font:700 10px/1 var(--f-mono);
     background:linear-gradient(180deg,var(--birch-hi),var(--birch));
     box-shadow:inset 0 1px 0 rgba(255,255,255,.6), inset 0 -2px 0 var(--ply-edge), 0 2px 3px rgba(38,23,10,.22); }
 
@@ -148,7 +153,7 @@
     background:linear-gradient(180deg,var(--birch-hi),var(--birch));
     box-shadow:inset 0 1px 0 rgba(255,255,255,.6), inset 0 -2px 0 var(--ply-edge), 0 1px 2px rgba(38,23,10,.22); }
   #context-hint b { font-weight:500; color:var(--amber-lo); text-decoration:underline wavy 1px; text-underline-offset:3px; }
-  #context-hint.warn b { color:var(--rust); }
+  #context-hint.warn b { color:var(--rust); text-decoration-color:var(--rust); }
 
   /* ---------- the parts tray: a birch craft-kit tray with compartments ---------- */
   .tray { position:absolute; left:50%; bottom:16px; transform:translateX(-50%);
@@ -166,7 +171,9 @@
   .tool[data-part] .glyph { margin-top:14px; }
   .tool .part { width:66px; height:22px; display:block; overflow:visible;
     transition:transform var(--t-med) var(--spring), filter var(--t-med) var(--settle); }
-  .tool:hover:not(:disabled) .part { transform:translateY(-3px) rotate(-3deg); }
+  .tool:hover:not(:disabled) .part { transform:translateY(-4px) rotate(-3deg); filter:drop-shadow(0 4px 3px rgba(38,23,10,.2)); }
+  .tool[data-part="doll"] .glyph { margin-top:8px; }
+  .tool[data-part="doll"] .part { height:30px; }
   .tool.active .part, .tool[aria-pressed="true"] .part { transform:translateY(-6px) rotate(-5deg);
     filter:drop-shadow(0 6px 4px rgba(38,23,10,.25)); }
   .tool.active, .tool[aria-pressed="true"] { box-shadow:var(--sh-well), inset 0 0 0 2px var(--amber), 0 0 0 3px rgba(185,120,47,.25); }
@@ -184,7 +191,7 @@
   .tool .key { position:absolute; top:4px; right:4px; padding:1px 3px 2px; border-radius:3px; color:var(--kraft-ink);
     font:600 9px/1 var(--f-mono); background:linear-gradient(180deg,var(--birch-hi),var(--birch));
     box-shadow:inset 0 -1.5px 0 var(--ply-edge), 0 1px 1px rgba(38,23,10,.2); }
-  .tool.edit { width:62px; justify-content:center; gap:5px; }
+  .tool.edit { width:62px; justify-content:flex-end; gap:5px; padding-bottom:9px; }
   .tool.edit .ico { width:22px; height:22px; }
   .tool.edit .label { font:600 10.5px/1 var(--f-ui); color:var(--label); white-space:nowrap; }
   .tool.edit:hover:not(:disabled) .ico { transform:translateY(-1px); }
@@ -214,11 +221,17 @@
     background:var(--kraft); clip-path:polygon(0 0,100% 0,50% 100%); }
   #context-bar[data-tail="up"]::after { bottom:auto; top:-8px; background:var(--kraft-hi); clip-path:polygon(50% 0,100% 100%,0 100%); }
   #context-bar[data-tail="none"]::after { display:none; }
+  #context-bar:not([data-tail="none"])::before { display:none; }
+  #context-bar .act[data-act="delete"] { margin-left:3px; }
+  #context-bar .act[data-act="delete"]::before { content:""; position:absolute; left:-5px; top:10px; bottom:10px; width:1px;
+    background:rgba(63,44,26,.3); }
   .act { position:relative; width:54px; height:56px; flex:none; display:flex; flex-direction:column; align-items:center;
     justify-content:center; gap:4px; padding:0; border:0; border-radius:var(--r-chip); cursor:pointer; color:var(--ink);
     background:var(--grain), linear-gradient(var(--birch-hi),var(--birch)); box-shadow:var(--sh-block);
     transition:transform var(--t-fast) var(--settle), box-shadow var(--t-press) var(--settle); }
   .act .label { font:600 10.5px/1 var(--f-ui); color:var(--ink); white-space:nowrap; }
+  .act .glyph { height:22px; }
+  .act.place .glyph { height:26px; }
   .act:hover:not(:disabled) { transform:translateY(-1px); }
   .act:active:not(:disabled) { transform:translateY(2px); transition-duration:var(--t-press);
     box-shadow:inset 0 1px 0 rgba(255,255,255,.5), inset 0 -1px 0 var(--ply-edge), 0 1px 1px rgba(38,23,10,.2); }
@@ -254,16 +267,17 @@
     background:rgba(36,23,12,.24); backdrop-filter:blur(4px); }
   .help-sheet { position:absolute; right:16px; top:16px; bottom:16px; width:min(440px,calc(100% - 32px)); overflow:auto;
     padding:0 26px 30px; border-radius:4px; rotate:.5deg; color:var(--ink);
-    background:repeating-linear-gradient(transparent 0 25px, rgba(96,132,160,.18) 25px 26px), linear-gradient(180deg,var(--cream),#f3e8d2);
-    background-attachment:local; box-shadow:var(--sh-card), 0 20px 40px -10px rgba(38,23,10,.35); }
+    background:linear-gradient(180deg,var(--cream),#f3e8d2); box-shadow:var(--sh-card), 0 20px 40px -10px rgba(38,23,10,.35); }
   .help-sheet::before { content:""; position:sticky; display:block; top:6px; z-index:2; width:16px; height:16px; margin:6px auto -22px; border-radius:50%;
     background:radial-gradient(circle at 35% 30%, var(--brass-hi), var(--brass) 50%, var(--brass-lo)); box-shadow:0 3px 3px rgba(0,0,0,.4); }
   .help-head { position:sticky; top:0; z-index:1; display:flex; align-items:center; justify-content:space-between;
     margin:0 -26px 4px; padding:24px 26px 8px; background:linear-gradient(var(--cream) 85%, rgba(251,245,232,0)); }
   .help-head h2 { margin:0; font:700 28px/1 var(--f-display); }
-  .help-sheet > p { margin:8px 0 16px; color:var(--label); font:500 18px/1.25 var(--f-hand); }
+  /* the intro alone sits on blue ruling, one 26 px line per rule, the baselines on the rules */
+  .help-sheet > p { margin:8px 0 16px; color:var(--label); font:400 14px/26px var(--f-ui); }
+  #help-intro { background:repeating-linear-gradient(transparent 0 25px, rgba(96,132,160,.22) 25px 26px) 0 -6px; }
   .help-sheet > p:last-child { font:400 12px/1.45 var(--f-ui); color:var(--muted); margin-top:18px; }
-  .joints { display:flex; gap:10px; margin:0 0 16px; padding:0; list-style:none; }
+  .joints { display:flex; justify-content:space-around; gap:10px; margin:0 0 16px; padding:0; list-style:none; }
   .joints li { width:72px; display:flex; flex-direction:column; align-items:center; gap:4px; }
   .joints svg { width:48px; height:32px; color:var(--ink); }
   .joints .stamp { margin:0; }
@@ -278,7 +292,7 @@
   #help-list small { display:block; margin-top:3px; color:var(--label); font:400 11px/1.3 var(--f-ui); }
   #help-list kbd { justify-self:end; text-align:right; color:var(--kraft-ink); font:600 10px/1.3 var(--f-mono); }
   #help-list kbd.m { font:500 15px/1.05 var(--f-hand); color:var(--label); }
-  #help-list kbd.k { display:flex; flex-wrap:wrap; justify-content:flex-end; align-items:center; gap:3px 2px; color:var(--label); }
+  #help-list kbd.k { display:flex; flex-direction:column; align-items:flex-end; gap:4px; color:var(--label); }
   #help-list kbd.k kbd { padding:3px 5px 4px; border-radius:4px; color:var(--kraft-ink); white-space:nowrap;
     background:linear-gradient(180deg,var(--birch-hi),var(--birch));
     box-shadow:inset 0 1px 0 rgba(255,255,255,.6), inset 0 -2px 0 var(--ply-edge), 0 1px 2px rgba(38,23,10,.22); }
@@ -339,8 +353,8 @@
     color:var(--kraft-ink); font:500 19px/1 var(--f-hand); transition:opacity .5s var(--settle);
     background:var(--fiber), linear-gradient(175deg,var(--kraft-hi),var(--kraft)); box-shadow:var(--sh-card); }
   .feel-prompt span { margin-right:6px; }
-  .feel-prompt button { flex:none; width:44px; height:44px; padding:0; border:0; border-radius:var(--r-chip); background:none;
-    font-size:17px; line-height:1; cursor:pointer; filter:grayscale(.2); }
+  .feel-prompt button { flex:none; width:44px; height:44px; display:grid; place-items:center; padding:0; border:0;
+    border-radius:var(--r-chip); background:none; color:var(--kraft-ink); cursor:pointer; }
   .feel-prompt button:hover { background:rgba(63,44,26,.1); }
 
   @media (pointer:fine) and (min-width:701px) {
@@ -351,22 +365,27 @@
     .tool .key, .mode-key { display:none; }
   }
   @media (max-width:700px) {
-    .brand { left:10px; top:15px; padding:8px 12px 8px 22px; }
+    .brand { left:12px; top:15px; padding:8px 12px 8px 22px; }
     .brand::before { left:7px; }
     .brand h1 { font-size:21px; }
     .brand p,#status { display:none; }
     #mode-toggle { top:10px; width:150px; }
     .mode-seg { font-size:11px; letter-spacing:.12em; gap:4px; }
     .mode-thumb::before, .mode-thumb::after { display:none; }
-    .top-actions { right:10px; top:10px; gap:8px; }
-    #context-hint { top:66px; font-size:19px; max-width:calc(100% - 28px); padding:7px 14px; }
-    #context-hint { white-space:nowrap; }
-    #context-hint .hint-text { overflow:hidden; text-overflow:ellipsis; }
+    .top-actions { right:12px; top:10px; gap:8px; }
+    /* the slip wraps to two lines rather than cutting the instructions off */
+    #context-hint { top:66px; font-size:18px; line-height:1.12; max-width:calc(100% - 24px); padding:6px 14px; text-wrap:balance; }
+    #context-hint .hint-text { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
     .tray { left:8px; right:8px; bottom:10px; transform:none; gap:4px; padding:8px 6px 14px; }
     .tray-parts { flex:3; gap:4px; }
     .tool, .tool.edit { flex:1; width:auto; min-width:50px; height:64px; }
     .tool[data-part] .glyph { margin-top:10px; }
-    .tool .part { width:52px; height:18px; }
+    .tool .part { width:46px; height:16px; }
+    .tool[data-part="doll"] .glyph { margin-top:6px; }
+    .tool[data-part="doll"] .part { height:24px; }
+    /* the armed pin moves to the well's top-right corner, clear of the lifted art */
+    .tool.active::after, .tool[aria-pressed="true"]::after { left:auto; right:5px; top:5px; }
+    .tool.edit { padding-bottom:8px; }
     .tool .tab { font-size:16px; bottom:5px; }
     .tab .long { display:none; } .tab .short { display:inline; }
     .rail { margin:6px 0; width:6px; }
@@ -389,7 +408,7 @@
   @media (max-width:700px) {
     .daylight { right:8px; top:auto; bottom:106px; transform:none; padding:8px 0; }
     .daylight input { height:72px; }
-    .resume-chip { top:112px; }
+    .resume-chip { top:128px; }
     .feel-prompt { left:8px; bottom:106px; transform:none; max-width:calc(100% - 78px); }
   }
   @media (pointer:coarse) {
@@ -405,13 +424,17 @@
   @media (max-height:420px) and (min-width:560px) {
     .tray { left:10px; bottom:8px; transform:none; }
     #place-bar { left:auto; right:10px; bottom:8px; transform:none; }
-    .daylight { top:62px; bottom:auto; right:10px; transform:none; flex-direction:row; width:auto; padding:0 10px; height:44px; }
+    .daylight { top:70px; bottom:auto; right:10px; transform:none; flex-direction:row; width:auto; padding:0 10px; height:44px; }
     .daylight input { writing-mode:horizontal-tb; direction:ltr; width:96px; height:44px;
       background:linear-gradient(90deg,#f3c77a, #c0703a 55%, #3a2b20) center / 100% 8px no-repeat; }
   }
   @media (max-height:500px) {
     .brand p, #status { display:none; }
     #context-hint { top:64px; padding:5px 12px; }
+  }
+  /* a big screen scales the chrome with the scene (the context bar positions itself, so it stays 1:1) */
+  @media (min-width:1600px) and (min-height:900px) {
+    .brand, #mode-toggle, .top-actions, #context-hint, .tray, #place-bar, .daylight, .feel-prompt { zoom:1.15; }
   }
   /* Skip link: off-screen until a keyboard user focuses it. */
   .skip-link { position:fixed; left:12px; top:-60px; z-index:60; padding:8px 13px; border-radius:8px;
@@ -438,8 +461,12 @@
         <symbol id="i-turn" viewBox="0 0 24 24"><path d="M18.6 12.6a6.6 6.6 0 1 1-2-5.1"/><path d="M17.4 3.7l-.7 3.9-3.9-.5"/><path d="M12 3.2v1.9"/></symbol>
         <symbol id="i-place" viewBox="0 0 24 24"><path d="M5.2 12.9c1.5 1.3 2.9 2.7 4.3 4.1 2.8-3.4 5.8-6.7 9.1-9.8"/></symbol>
         <symbol id="i-move" viewBox="0 0 24 24"><path d="M12 4.2v15.6M4.2 12h15.6M9.6 6.5 12 4.1l2.4 2.4M9.6 17.5 12 19.9l2.4-2.4M6.5 9.6 4.1 12l2.4 2.4M17.5 9.6l2.4 2.4-2.4 2.4"/></symbol>
-        <symbol id="i-whole" viewBox="0 0 24 24"><path d="M3.9 12.4 12.5 3.8a1.4 1.4 0 0 1 2 2L5.9 14.4a1.4 1.4 0 0 1-2-2z"/><path d="M9.5 18.1l8.6-8.7a1.4 1.4 0 0 1 2.1 2.1l-8.7 8.6a1.4 1.4 0 0 1-2-2z"/><circle cx="12.1" cy="12" r="1.7" fill="currentColor" stroke="none"/></symbol>
+        <symbol id="i-whole" viewBox="0 0 24 24"><path d="M12 3.1c4.9-.1 8.9 3.9 8.9 8.9s-4 8.9-8.9 8.9S3.1 17 3.1 12 7.1 3.2 12 3.1z" stroke-dasharray="2.4 2.3"/><path d="M7.8 16.4c2.9-2.8 5.6-5.7 8.4-8.6M7.9 7.7c2.8 2.9 5.6 5.8 8.3 8.7"/><circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/></symbol>
         <symbol id="i-copy" viewBox="0 0 24 24"><path d="M5.2 13.6 14 4.8a1.4 1.4 0 0 1 2 2l-8.8 8.8a1.4 1.4 0 0 1-2-2z"/><path d="M9 17.4l8.8-8.8a1.4 1.4 0 0 1 2 2L11 19.4a1.4 1.4 0 0 1-2-2z" stroke-dasharray="2.6 2.2"/></symbol>
+        <symbol id="i-stick" viewBox="0 0 24 24"><path d="M5.3 20.6 19.6 6.3a1.6 1.6 0 0 0-2.2-2.3L3.1 18.4a1.6 1.6 0 0 0 2.2 2.2z"/><path d="M8.6 16.3c2.3-2.4 4.6-4.7 7-7" stroke-width="1" opacity=".55"/></symbol>
+        <symbol id="i-joint" viewBox="0 0 24 24"><path d="M3.9 13.4c5.4-.2 10.8-.2 16.2 0a1.5 1.5 0 0 1 0 3c-5.4.2-10.8.2-16.2 0a1.5 1.5 0 0 1 0-3z"/><path d="M8.7 21.8 18.9 5.2a1.5 1.5 0 0 0-2.6-1.6L6.1 20.2a1.5 1.5 0 0 0 2.6 1.6z"/><circle cx="11.2" cy="14.9" r="2.3" fill="currentColor" stroke="none"/></symbol>
+        <symbol id="i-thumb-up" viewBox="0 0 24 24"><path d="M7.6 10.4v9.3H4.8c-.4-3.1-.4-6.2 0-9.3z"/><path d="M7.6 10.6c1.9-1.4 3.4-3.4 4.1-6.1.3-1 2.4-.7 2.4 1.1 0 1.4-.4 2.7-1 3.9h5.1c1.2 0 2 1.1 1.7 2.2l-1.6 6.1c-.3 1-1.1 1.6-2.1 1.6H7.6"/></symbol>
+        <symbol id="i-thumb-down" viewBox="0 0 24 24"><g transform="matrix(1 0 0 -1 0 24.4)"><path d="M7.6 10.4v9.3H4.8c-.4-3.1-.4-6.2 0-9.3z"/><path d="M7.6 10.6c1.9-1.4 3.4-3.4 4.1-6.1.3-1 2.4-.7 2.4 1.1 0 1.4-.4 2.7-1 3.9h5.1c1.2 0 2 1.1 1.7 2.2l-1.6 6.1c-.3 1-1.1 1.6-2.1 1.6H7.6"/></g></symbol>
         <symbol id="i-cut" viewBox="0 0 24 24"><circle cx="7" cy="17.3" r="2.5"/><circle cx="17" cy="17.3" r="2.5"/><path d="M8.7 15.5 16.2 4.6M15.3 15.5 7.8 4.6"/></symbol>
         <symbol id="i-glue" viewBox="0 0 24 24"><path d="M8 11.2h7.9v8.3a1.6 1.6 0 0 1-1.6 1.6H9.6A1.6 1.6 0 0 1 8 19.5z"/><path d="M10.1 11.1V8.6h3.7v2.5M11.3 8.5l.7-4 .7 4"/><path d="M8.2 15.2c2.6.3 5 .2 7.6-.1"/><path d="M18.6 5.4c.9 1.2 1.4 2 1.4 2.6a1.4 1.4 0 0 1-2.8 0c0-.6.5-1.4 1.4-2.6z" fill="currentColor"/></symbol>
         <symbol id="i-unglue" viewBox="0 0 24 24"><path d="M8 11.2h7.9v8.3a1.6 1.6 0 0 1-1.6 1.6H9.6A1.6 1.6 0 0 1 8 19.5z"/><path d="M10.1 11.1V8.6h3.7v2.5M11.3 8.5l.7-4 .7 4"/><path d="M4.5 20.5 19.7 4.2"/></symbol>
@@ -458,7 +485,7 @@
         <linearGradient id="birch-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f6e2b8"/><stop offset=".55" stop-color="#e2bf84"/><stop offset="1" stop-color="#c39a5c"/></linearGradient>
         <symbol id="p-stick" viewBox="0 0 66 22"><rect x="2" y="6" width="62" height="10" rx="5" fill="url(#birch-fill)" stroke="#a77a45" stroke-width=".8"/><path d="M10 9.6c12-.6 26 .5 44-.3M14 12.6c10 .4 22-.3 36 .2" stroke="#b8894f" stroke-width=".6" fill="none" opacity=".8"/></symbol>
         <symbol id="p-half" viewBox="0 0 66 22"><path d="M18 6h28.5v10H18a5 5 0 0 1 0-10z" fill="url(#birch-fill)" stroke="#a77a45" stroke-width=".8"/><path d="M20 9.6c8-.5 16 .4 24-.2M22 12.6c7 .3 14-.2 21 .1" stroke="#b8894f" stroke-width=".6" fill="none" opacity=".8"/><path d="M46.5 6.4v9.2" stroke="#9c6f3c" stroke-width="1.6"/></symbol>
-        <symbol id="p-doll" viewBox="0 0 66 22"><circle cx="33" cy="5.6" r="4.2" fill="url(#birch-fill)" stroke="#a77a45" stroke-width=".8"/><path d="M28.6 11.2c0-1.6 1.8-2.4 4.4-2.4s4.4.8 4.4 2.4v9.2h-8.8z" fill="#b9782f" stroke="#7b5530" stroke-width=".8"/><path d="M28.8 12.2l-4.6 4.2M37.2 12.2l4.6 4.2" stroke="#a77a45" stroke-width="2" stroke-linecap="round"/></symbol>
+        <symbol id="p-doll" viewBox="11 -1 44 23"><circle cx="33" cy="5.6" r="4.2" fill="url(#birch-fill)" stroke="#a77a45" stroke-width=".8"/><path d="M28.6 11.2c0-1.6 1.8-2.4 4.4-2.4s4.4.8 4.4 2.4v9.2h-8.8z" fill="#b9782f" stroke="#7b5530" stroke-width=".8"/><path d="M28.8 12.2l-4.6 4.2M37.2 12.2l4.6 4.2" stroke="#a77a45" stroke-width="2" stroke-linecap="round"/></symbol>
         <!-- the three joints, inked for the help card: a stick is an ink outline round a cream core -->
         <symbol id="d-lap" viewBox="0 0 48 32"><g fill="none" stroke-linecap="round"><path d="M5 20.2c12-.3 25-.3 38 .1" stroke="currentColor" stroke-width="5.2"/><path d="M5 20.2c12-.3 25-.3 38 .1" stroke="#fbf5e8" stroke-width="2"/><path d="M14.5 30.2 33.6 5.8" stroke="currentColor" stroke-width="5.2"/><path d="M14.5 30.2 33.6 5.8" stroke="#fbf5e8" stroke-width="2"/></g><circle cx="22.4" cy="20.2" r="1.8" fill="#cf9e47" stroke="#7d5420" stroke-width=".8"/></symbol>
         <symbol id="d-butt" viewBox="0 0 48 32"><g fill="none" stroke-linecap="round"><path d="M5 26.4c12-.2 25-.2 38 .2" stroke="currentColor" stroke-width="5.2"/><path d="M5 26.4c12-.2 25-.2 38 .2" stroke="#fbf5e8" stroke-width="2"/><path d="M24.2 4.6c-.2 6-.2 12.3 0 18.4" stroke="currentColor" stroke-width="5.2"/><path d="M24.2 4.6c-.2 6-.2 12.3 0 18.4" stroke="#fbf5e8" stroke-width="2"/></g><circle cx="24.2" cy="23.6" r="1.8" fill="#cf9e47" stroke="#7d5420" stroke-width=".8"/></symbol>

@@ -127,9 +127,16 @@ export function createCharm(ctx) {
   }
   const moteGeo = new THREE.BufferGeometry();
   moteGeo.setAttribute('position', new THREE.BufferAttribute(motePos, 3));
-  const motes = new THREE.Points(moteGeo, new THREE.PointsMaterial({
-    color: '#fff3dc', size: 0.0022, transparent: true, opacity: 0.55,
-    blending: THREE.AdditiveBlending, depthWrite: false }));
+  // a soft round dot, never a hard square, and capped at 5 css px however near the camera
+  const moteMat = new THREE.PointsMaterial({
+    color: '#fff3dc', size: 0.0022, transparent: true, opacity: 0.55, map: softDot(),
+    blending: THREE.AdditiveBlending, depthWrite: false });
+  const capPx = (5 * Math.min(window.devicePixelRatio || 1, 2)).toFixed(1);
+  moteMat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader.replace('#include <logdepthbuf_vertex>',
+      `gl_PointSize = min( gl_PointSize, ${capPx} );\n#include <logdepthbuf_vertex>`);
+  };
+  const motes = new THREE.Points(moteGeo, moteMat);
   scene.add(motes);
 
   // ---------- confetti + light swell: the survival celebration ----------
@@ -195,4 +202,14 @@ export function createCharm(ctx) {
 
   ctx.charmUpdate = update;
   ctx.celebrate = celebrate;
+}
+
+// a small radial soft dot for Points sprites (dust motes, sawdust): white, alpha fading out
+export function softDot(){
+  const c = document.createElement('canvas'); c.width = c.height = 32;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(16, 16, 0, 16, 16, 16);
+  grad.addColorStop(0, 'rgba(255,255,255,1)'); grad.addColorStop(.45, 'rgba(255,255,255,.85)'); grad.addColorStop(1, 'rgba(255,255,255,0)');
+  g.fillStyle = grad; g.fillRect(0, 0, 32, 32);
+  const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
 }

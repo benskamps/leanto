@@ -22,6 +22,7 @@ export function createWorkbench(ctx) {
   const rm = matchMedia('(prefers-reduced-motion: reduce)');
   let reduced = rm.matches;
   if (rm.addEventListener) rm.addEventListener('change', e => { reduced = e.matches; });
+  const narrow = matchMedia('(max-width: 700px)');
   let actions = {};
   const run = name => (...args) => { if (actions[name]) actions[name](...args); };
 
@@ -94,7 +95,7 @@ export function createWorkbench(ctx) {
     const use = document.createElementNS(SVG, 'use'); use.setAttribute('href', `#${id}`); svg.appendChild(use);
     return svg;
   }
-  const HELP_ICON = { pick:'i-stand', join:'i-whole', free:'i-move', place:'i-place', turn:'i-turn', flip:'i-fit',
+  const HELP_ICON = { pick:'i-stick', join:'i-joint', free:'i-move', place:'i-place', turn:'i-turn', flip:'i-fit',
     fit:'i-fit', stand:'i-stand', cancel:'i-cancel', select:'i-move', move:'i-move', copy:'i-copy', cut:'i-cut',
     glue:'i-glue', nudge:'i-move', orbit:'i-view', pan:'i-view', zoom:'i-view', view:'i-view', reveal:'i-run',
     throw:'i-run', undo:'i-undo', photo:'i-sun', sound:'i-sound' };
@@ -122,10 +123,9 @@ export function createWorkbench(ctx) {
         const key = document.createElement('kbd');
         key.className = text === '—' ? 'none' : kind;
         if (kind === 'k' && text !== '—'){         // each key its own little keycap
-          text.split(' · ').forEach((k, i) => {
-            if (i) key.append(' · ');
+          for (const k of text.split(' · ')){       // one cap per line, no separators
             const cap = document.createElement('kbd'); cap.textContent = k; key.append(cap);
-          });
+          }
         } else key.textContent = text;
         row.append(key);
       }
@@ -156,7 +156,8 @@ export function createWorkbench(ctx) {
       if (!s.valid && s.parked) return 'Something is in the way here. Drag it somewhere clear.';
       if (s.free) return 'Placing freely (Alt): it will not click onto dots.';
       if (s.armed === 'doll') return `${cap(tap)} where the doll stands.`;
-      return s.device === 'touch' ? 'Drag it near a dot to click it on, or set it on the mat.'
+      if (s.device === 'touch' && !s.posed) return 'Touch where the next one goes, or Cancel.';
+      return s.device === 'touch' ? 'Drag it near a dot, or set it on the mat.'
         : 'Bring it near a dot to click it on, or set it on the mat. S stands it up.';
     }
     if (typeof s.selection.primary === 'string' && s.selection.primary.startsWith('doll-'))
@@ -174,6 +175,9 @@ export function createWorkbench(ctx) {
   // textContent is exactly the hint string (the angle on the stamp is CSS content).
   const BLOCKED = 'Doesn\'t fit there — try Turn.';
   let warnUntil = 0, warnTimer = 0, hintKey = '', hintText = null;
+  // a successful Place gets its own beat: a stamped "LAP JOINT glued." slip held at least
+  // 600 ms (and up to 1.6 s, until the next ghost is up), during which no warning shows
+  let okText = null, okMin = 0, okUntil = 0, okTimer = 0;
   const TOKENS = /(\b(?:Turn|Fit|Place)\b|(?<![\w↵])[RVSB↵](?![\w]))/;
   function hintNodes(text){
     const wrap = document.createElement('span'); wrap.className = 'hint-text';
@@ -197,10 +201,12 @@ export function createWorkbench(ctx) {
   }
   function renderHint(s){
     if (!s) return;
-    const blocked = performance.now() < warnUntil && s.armed && s.world === 'build';
-    const text = blocked ? BLOCKED : hintFor(s);
+    const now = performance.now();
+    const ok = okText && s.world === 'build' && (now < okMin || (now < okUntil && !(s.armed && s.posed)));
+    const blocked = !ok && now < warnUntil && s.armed && s.world === 'build';
+    const text = ok ? okText : blocked ? BLOCKED : hintFor(s);
     const warn = blocked || text.startsWith('Something is in the way');
-    const angle = !blocked && s.joint && s.angle != null ? `${Math.round(s.angle)}°` : '';
+    const angle = ok ? '' : !blocked && s.joint && s.angle != null ? `${Math.round(s.angle)}°` : '';
     const key = `${text}|${warn}|${angle}`;
     if (key === hintKey) return;
     hintKey = key;
@@ -213,10 +219,24 @@ export function createWorkbench(ctx) {
     const stamp = els.hint.querySelector('.stamp');
     if (stamp){ if (angle) stamp.dataset.angle = angle; else delete stamp.dataset.angle; }
     els.hint.classList.toggle('warn', warn);
+    els.hint.classList.toggle('ok', !!ok);
   }
   els.hint.addEventListener('animationend', () => els.hint.classList.remove('restick'));
+  function placed({ joint, moved } = {}){
+    const touch = lastState && lastState.device === 'touch';
+    const name = { lap:'Lap joint', butt:'Butt joint', apex:'Apex joint' }[joint];
+    const next = moved ? '' : touch ? ' Touch where the next one goes.' : ' Move on to place another.';
+    okText = name ? `${name} glued.${next}` : `Set down.${next}`;
+    const now = performance.now();
+    okMin = now + 600; okUntil = now + 1600; warnUntil = 0;
+    renderHint(lastState);
+    clearTimeout(okTimer);
+    okTimer = setTimeout(() => renderHint(lastState), 620);
+    setTimeout(() => { if (performance.now() >= okUntil){ okText = null; renderHint(lastState); } }, 1650);
+  }
   // a Place that is refused says so on the slip for a moment
   function warnBlocked(){
+    okText = null;
     warnUntil = performance.now() + 1600;
     renderHint(lastState);
     clearTimeout(warnTimer); warnTimer = setTimeout(() => renderHint(lastState), 1650);
@@ -247,7 +267,9 @@ export function createWorkbench(ctx) {
     els.pbFit.hidden = s.armed === 'doll';
     // the button names what a tap will do next
     if (s.stand){
-      els.pbStand.querySelector('.label').textContent = { lay:'Stand up', stand:'Lean', lean:'Lay flat' }[s.stand] || 'Stand';
+      const short = narrow.matches;              // a 50 px phone chip takes the short verb
+      els.pbStand.querySelector('.label').textContent = (short ? { lay:'Stand', stand:'Lean', lean:'Lay' }
+        : { lay:'Stand up', stand:'Lean', lean:'Lay flat' })[s.stand] || 'Stand';
       els.pbStand.title = { lay:'Now lying: stand it up (S)', stand:'Now standing: lean it 30° (S)', lean:'Now leaning: lay it flat (S)' }[s.stand] || 'Stand (S)';
     }
     if (helpDevice !== s.device){ helpDevice = s.device; renderHelp(s.device); }
@@ -265,13 +287,15 @@ export function createWorkbench(ctx) {
     if (els.contextBar.hidden) shownAt = performance.now();
     els.contextBar.hidden = false;
     for (const [name, b] of Object.entries(ctxButtons)) b.hidden = !spec.buttons.includes(name);
-    if (spec.glueLabel){                         // on = glued: the chip shows it, a press unglues
-      const on = spec.glueLabel === 'Unglue', label = on ? 'Glued' : 'Glue';
+    if (spec.glueLabel){                         // on = glued: the chip keeps the on fill, its label is the verb a press does
+      const on = spec.glueLabel === 'Unglue', label = on ? 'Unglue' : 'Glue';
       const l = ctxButtons.glue.querySelector('.label');
       if (l.textContent !== label){
         l.textContent = label;
         ctxButtons.glue.setAttribute('aria-pressed', on ? 'true' : 'false');
-        ctxButtons.glue.title = on ? 'Glued: press to unglue (G)' : 'Glue on / off (G)';
+        ctxButtons.glue.title = on ? 'Glued. Press to unglue (G)' : 'Glue it (G)';
+        const use = ctxButtons.glue.querySelector('use');
+        if (use) use.setAttribute('href', on ? '#i-unglue' : '#i-glue');
       }
     }
     if (ctxButtons.cutok) ctxButtons.cutok.disabled = !spec.cutReady;
@@ -323,20 +347,28 @@ export function createWorkbench(ctx) {
   }
 
   function bind(next){ actions = next || {}; }
-  // the status line: counts in bold and a lamp (amber frozen, rust running); written on change only
+  // the status line: the counts in bold and a lamp (amber frozen, rust running); the rest
+  // of the readout (mode, what is being placed) is for screen readers only, so the tag never
+  // rewraps or changes width. Written on change only.
   let statusText = null;
   function setStatus(text){
     if (lastState) renderHint(lastState);          // the table may have emptied
     if (text === statusText) return;
     statusText = text;
     const frag = document.createDocumentFragment();
-    for (const part of text.split(/(\d+)/)){
+    const m = /^(.*?\bglued)(.*)$/.exec(text);
+    const shown = m ? m[1] : text, rest = m ? m[2] : '';
+    for (const part of shown.split(/(\d+)/)){
       if (!part) continue;
       if (/^\d+$/.test(part)){ const b = document.createElement('b'); b.textContent = part; frag.appendChild(b); }
       else frag.appendChild(document.createTextNode(part));
     }
+    const sweep = / · BACKSPACE AGAIN TO SWEEP/.exec(rest);
+    const quiet = sweep ? rest.replace(sweep[0], '') : rest;
+    if (quiet){ const sr = document.createElement('span'); sr.className = 'sr-only'; sr.textContent = quiet; frag.appendChild(sr); }
     const led = document.createElement('span'); led.className = 'led'; led.setAttribute('aria-hidden', 'true');
     frag.appendChild(led);
+    if (sweep){ const w = document.createElement('span'); w.className = 'sweep'; w.textContent = 'Backspace again to sweep'; frag.appendChild(w); }
     els.status.replaceChildren(frag);
   }
   function setMuted(muted){
@@ -346,5 +378,5 @@ export function createWorkbench(ctx) {
     els.sound.title = muted ? 'Sound is off' : 'Sound is on';
   }
   function hide(on){ els.root.hidden = !!on; }
-  return { bind, setStatus, setMuted, setHelp, hide, els, showContext, placeContext, warnBlocked, state: () => lastState };
+  return { bind, setStatus, setMuted, setHelp, hide, els, showContext, placeContext, warnBlocked, placed, state: () => lastState };
 }

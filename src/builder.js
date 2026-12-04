@@ -9,6 +9,7 @@
 
 import * as THREE from './vendor/three/three.module.min.js';
 import { JOINTS, STEP_DEG, partByKind, partOfRec } from './parts.js';
+import { softDot } from './charm.js';
 
 const DEG = Math.PI / 180;
 const CUT_FRACTIONS = [1/4, 1/3, 1/2, 2/3, 3/4];
@@ -59,17 +60,24 @@ export function createBuilder(ctx) {
   if (rmq.addEventListener) rmq.addEventListener('change', e => { reduced = e.matches; ctx.reducedMotion = e.matches; });
 
   // ---------- ghost visuals ----------
-  // warm translucent birch when it fits, red-grey when something is in the way; each
-  // ghost mesh carries a back-face shell that glows softly round its edge
-  const matOk = new THREE.MeshStandardMaterial({ color: 0xf0cf96, emissive: 0x6b3a10, roughness: .6,
-    transparent: true, opacity: .62, depthWrite: false });
+  // warm translucent birch when it fits, red-grey when something is in the way. Each
+  // ghost mesh carries two back-face shells: an amber rim, and a thin dark edge outside
+  // it, so the ghost reads on the green mat, on walnut and on pale birch alike (normal
+  // blending: an additive glow vanished on the light mat). A phone gets a denser body.
+  const matOk = new THREE.MeshStandardMaterial({ color: 0xe8b870, emissive: 0x7a420f, roughness: .6,
+    transparent: true, opacity: .72, depthWrite: false });
   const matBad = new THREE.MeshStandardMaterial({ color: 0xb9a2a0, emissive: 0x3a0d0d, roughness: .8,
-    transparent: true, opacity: .45, depthWrite: false });
-  const shellOk = new THREE.MeshBasicMaterial({ color: 0xffcf7a, side: THREE.BackSide, blending: THREE.AdditiveBlending,
-    transparent: true, opacity: .22, depthWrite: false });
-  const shellBad = new THREE.MeshBasicMaterial({ color: 0xb0574a, side: THREE.BackSide, blending: THREE.AdditiveBlending,
-    transparent: true, opacity: .30, depthWrite: false });
+    transparent: true, opacity: .5, depthWrite: false });
+  const shellOk = new THREE.MeshBasicMaterial({ color: 0xffb347, side: THREE.BackSide,
+    transparent: true, opacity: .62, depthWrite: false });
+  const shellBad = new THREE.MeshBasicMaterial({ color: 0xb0574a, side: THREE.BackSide,
+    transparent: true, opacity: .55, depthWrite: false });
+  const edgeMat = new THREE.MeshBasicMaterial({ color: 0x2e1c0b, side: THREE.BackSide,
+    transparent: true, opacity: .38, depthWrite: false });
   const MAX_SHELLS = 8;
+  // stick shells thicken across the stick and barely along it (a uniform 6% would hide
+  // inside a 2 mm stick); other parts grow evenly
+  const RIM_STICK = [1.02, 1.9, 1.32], EDGE_STICK = [1.035, 2.6, 1.55];
   const ghostRoot = new THREE.Group(); ghostRoot.visible = false; scene.add(ghostRoot);
   const ghostMeshes = [];
 
@@ -131,7 +139,7 @@ export function createBuilder(ctx) {
     if (reduced || !point) return;
     const e = echoes[echoNext]; echoNext = (echoNext + 1) % echoes.length;
     e.start = performance.now() + delayMs; e.live = true; e.sp.position.copy(point);
-    e.base = pxScale((isTouch() ? 34 : 26));
+    e.base = pxScale(ringPx());
   }
 
   const MAX_DOTS = 96;
@@ -161,7 +169,11 @@ export function createBuilder(ctx) {
   };
   const dots = new THREE.Points(dotGeo, dotMat);
   dots.renderOrder = 29; dots.frustumCulled = false; dots.visible = false; scene.add(dots);
-  const DOT_IDLE = new THREE.Color(0xffffff), DOT_HOT = new THREE.Color(0xffe0a0), DOT_CUT = new THREE.Color(0xf7d27a);
+  // while a joint is caught the other pins step back (dimmed) so the caught one is unmistakable
+  const DOT_IDLE = new THREE.Color(0xffffff), DOT_HOT = new THREE.Color(0xffe0a0), DOT_CUT = new THREE.Color(0xf7d27a),
+    DOT_DIM = new THREE.Color(0x9a948c);
+  // the joint ring's sprite size: the drawn ring is 3/4 of it (about 24 px on a desktop)
+  const ringPx = () => isTouch() ? 42 : 32;
 
   // ---------- joint-made feedback: a glue bead pops and a pinch of sawdust shakes off ----------
   function beadTexture(){
@@ -174,7 +186,10 @@ export function createBuilder(ctx) {
     g.beginPath(); g.ellipse(24, 22, 7, 4.5, -0.6, 0, Math.PI * 2); g.fillStyle = 'rgba(255,255,255,.9)'; g.fill();
     const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
   }
-  const fx = { t: 1, life: .42, point: new THREE.Vector3(), dirs: [], wpp: 0 };
+  // timed on the wall clock, not summed frame deltas, so a slow device still shows the bead
+  // for its whole life (it may get few frames, but never zero); `probe` freezes the clock
+  // at a set age for a deterministic look (api.fxProbe)
+  const fx = { start: -1e9, life: .6, point: new THREE.Vector3(), dirs: [], wpp: 0, probe: null };
   fx.bead = new THREE.Sprite(new THREE.SpriteMaterial({ map: beadTexture(), transparent: true,
     depthTest: false, depthWrite: false, sizeAttenuation: false }));
   fx.bead.renderOrder = 31; fx.bead.visible = false; scene.add(fx.bead);
@@ -182,11 +197,11 @@ export function createBuilder(ctx) {
   const moteGeo = new THREE.BufferGeometry();
   moteGeo.setAttribute('position', new THREE.Float32BufferAttribute(new Float32Array(MOTES * 3), 3));
   fx.motes = new THREE.Points(moteGeo, new THREE.PointsMaterial({ color: 0xd9b679, size: 2.5, sizeAttenuation: false,
-    transparent: true, depthTest: false, depthWrite: false }));
+    map: softDot(), transparent: true, depthTest: false, depthWrite: false }));
   fx.motes.renderOrder = 31; fx.motes.frustumCulled = false; fx.motes.visible = false; scene.add(fx.motes);
   for (let i = 0; i < MOTES; i++) fx.dirs.push({ d: new THREE.Vector3(), dist: 0 });
   fx.play = (point, normal) => {
-    fx.t = 0; fx.life = reduced ? .3 : .42;
+    fx.start = performance.now(); fx.life = reduced ? .4 : .6;
     fx.point.copy(point);
     fx.wpp = pxScale(1) * camera.position.distanceTo(point);        // world metres per screen px there
     const n = (normal && normal.lengthSq() > 1e-8 ? normal.clone() : new THREE.Vector3(0, 1, 0)).normalize();
@@ -200,16 +215,16 @@ export function createBuilder(ctx) {
     fx.bead.position.copy(point);
     fx.bead.visible = true; fx.motes.visible = !reduced;
   };
-  // 0 -> 1.25 by 90 ms, settling to 1 by 180 ms (a spring), then a hold that fades out
+  // 0 -> 1.25 by 90 ms, settling to 1 by 180 ms (a spring), held to 360 ms, then fading out
   const beadScale = t => t < .09 ? 1.25 * (t / .09) : t < .18 ? 1.25 - .25 * ((t - .09) / .09) : 1;
-  function fxFrame(dt){
-    if (fx.t >= fx.life){ return; }
-    fx.t += dt;
-    if (fx.t >= fx.life){ fx.bead.visible = false; fx.motes.visible = false; return; }
-    const t = fx.t, px = pxScale(9);
+  function fxFrame(){
+    const t = fx.probe != null ? fx.probe / 1000 : (performance.now() - fx.start) / 1000;
+    if (t < 0 || t >= fx.life){ fx.bead.visible = false; fx.motes.visible = false; return; }
+    fx.bead.visible = true; fx.motes.visible = !reduced && t < .42;
+    const px = pxScale(isTouch() ? 12 : 10);
     if (reduced){ fx.bead.scale.setScalar(px); fx.bead.material.opacity = 1; return; }
     fx.bead.scale.setScalar(px * beadScale(t));
-    fx.bead.material.opacity = t < .18 ? 1 : Math.max(0, 1 - (t - .18) / .24);
+    fx.bead.material.opacity = t < .36 ? 1 : Math.max(0, 1 - (t - .36) / .24);
     const k = 1 - Math.pow(1 - Math.min(1, t / .42), 3);          // ease-out
     const p = moteGeo.attributes.position;
     for (let i = 0; i < MOTES; i++){
@@ -219,7 +234,7 @@ export function createBuilder(ctx) {
     }
     p.needsUpdate = true;
     fx.motes.material.opacity = 1 - t / .42;
-    fx.motes.material.size = 2.5 * renderer().getPixelRatio();
+    fx.motes.material.size = 3.5 * renderer().getPixelRatio();
   }
 
   // ---------- a refused Place shakes the ghost: 3 px, two cycles, 180 ms ----------
@@ -246,8 +261,10 @@ export function createBuilder(ctx) {
     lastFree: null,              // { x, y, pos } the last free pose (a ray over the sky keeps it)
     snap: null,                  // { rec, index, cands, fitIndex, key, point, normal, cand }
     dirty: true,
+    rest: null,                  // { x, y } just placed with the mouse: no ghost until it moves on
     lastEmit: '',
   };
+  const REST_PX = 14;
 
   // ---------- pose solvers ----------
   const _mT = new THREE.Matrix4(), _mG = new THREE.Matrix4();
@@ -519,7 +536,7 @@ export function createBuilder(ctx) {
   // ---------- the per-pointer solve ----------
   function solve(){
     g.dirty = false;
-    if (!g.part || !g.pointer.has){ g.hasPose = false; g.snap = null; return; }
+    if (!g.part || !g.pointer.has || g.rest){ g.hasPose = false; g.snap = null; return; }
     const { x, y } = g.pointer;
     const nodesOk = ctx.buildMode && g.part.stick && !g.noSnap && !g.freeOnly;
     const hit = nodesOk ? nearestNode(x, y) : null;
@@ -565,14 +582,15 @@ export function createBuilder(ctx) {
         mesh = new THREE.Mesh(undefined, matOk); mesh.renderOrder = 3; ghostRoot.add(mesh); ghostMeshes[i] = mesh;
         if (i < MAX_SHELLS){
           const shell = new THREE.Mesh(undefined, shellOk); shell.renderOrder = 2; mesh.add(shell); mesh.userData.shell = shell;
+          const edge = new THREE.Mesh(undefined, edgeMat); edge.renderOrder = 1; mesh.add(edge); mesh.userData.edge = edge;
         }
       }
       mesh.geometry = g.part.ghostGeometry(ctx, m.tpl);
-      const shell = mesh.userData.shell;
+      const shell = mesh.userData.shell, edge = mesh.userData.edge;
       if (shell){
-        shell.geometry = mesh.geometry;
-        // a thin stick would hide a uniform 6% shell inside itself: thicken across, barely along
-        if (g.part.stick) shell.scale.set(1.02, 1.8, 1.3); else shell.scale.setScalar(1.06);
+        shell.geometry = mesh.geometry; edge.geometry = mesh.geometry;
+        if (g.part.stick){ shell.scale.set(...RIM_STICK); edge.scale.set(...EDGE_STICK); }
+        else { shell.scale.setScalar(1.07); edge.scale.setScalar(1.12); }
       }
       mesh.position.copy(m.relPos); mesh.quaternion.copy(m.relQuat);
       mesh.visible = true;
@@ -593,7 +611,7 @@ export function createBuilder(ctx) {
     g.standYaw = opts.move ? 0 : cameraFacingYaw();
     setMembers(g.tpl, opts.members);
     g.snap = null; g.parked = false; g.dragging = false; g.freeOnly = false; g.lastFree = null;
-    g.shownFresh = true;
+    g.shownFresh = true; g.rest = null;
     g.dirty = true;
     if (opts.pointer) setPointer(opts.pointer.x, opts.pointer.y);
     emit();
@@ -602,7 +620,7 @@ export function createBuilder(ctx) {
   function disarm(){
     if (g.move) cancelMove();
     g.part = null; g.tpl = null; g.members = null; g.snap = null; g.hasPose = false;
-    g.parked = false; g.dragging = false; g.baseQuat = null;
+    g.parked = false; g.dragging = false; g.baseQuat = null; g.rest = null;
     ghostRoot.visible = false; ring.visible = false; dots.visible = false; shakeT = -1;
     emit();
   }
@@ -619,6 +637,7 @@ export function createBuilder(ctx) {
     return Math.round(Math.atan2(d.z, -d.x) / step) * step;
   }
   function setPointer(x, y){
+    if (g.rest && Math.hypot(x - g.rest.x, y - g.rest.y) > REST_PX) g.rest = null;
     g.pointer.x = x; g.pointer.y = y; g.pointer.has = true; g.dirty = true; g.freeOnly = false;
   }
   function setNoSnap(on){
@@ -844,7 +863,11 @@ export function createBuilder(ctx) {
     else {
       g.snap = null; g.dirty = true; g.parked = false;
       if (isTouch()) clearPointer();       // phone: the next ghost waits for the next touch
+      // mouse: the next ghost waits until the pointer moves on, so it never re-catches the
+      // joint the new part now fills and turns the moment of success into a red "in the way"
+      else if (g.pointer.has) g.rest = { x: g.pointer.x, y: g.pointer.y };
     }
+    if (ctx.onPlaced) ctx.onPlaced({ joint: bonds > 0 ? joint : null, kind: window.__leanto.lastPlacement.kind, moved: !g.reuse });
     emit();
     return placed;
   }
@@ -988,6 +1011,7 @@ export function createBuilder(ctx) {
       ghostRoot.position.copy(g.shown.pos); ghostRoot.quaternion.copy(g.shown.quat);
       blockedFlash = Math.max(0, blockedFlash - dt);
       const bad = !g.valid || blockedFlash > 0 || (!ctx.buildMode && !g.part.runOk);
+      matOk.opacity = isTouch() ? .8 : .72;
       for (const m of ghostMeshes){
         m.material = bad ? matBad : matOk;
         if (m.userData.shell) m.userData.shell.material = bad ? shellBad : shellOk;
@@ -1007,7 +1031,7 @@ export function createBuilder(ctx) {
     if (show && g.snap){
       ringPulse = Math.max(0, ringPulse - dt * 6);
       ring.visible = true; ring.position.copy(g.snap.point);
-      ring.scale.setScalar(pxScale((isTouch() ? 34 : 26) * (1 + ringPulse * 0.6)));
+      ring.scale.setScalar(pxScale(ringPx() * (1 + ringPulse * 0.6)));
       ring.material.color.setHex(g.valid ? 0xffffff : 0xb89a9a);
       if (echoOnCatch){ echoOnCatch = false; fireEcho(0, g.snap.point); }
     } else { ring.visible = false; echoOnCatch = false; }
@@ -1021,7 +1045,7 @@ export function createBuilder(ctx) {
       const k = 1 - Math.pow(1 - t, 3);
       e.sp.visible = true; e.sp.scale.setScalar(e.base * (1 + 1.1 * k)); e.sp.material.opacity = .5 * (1 - k);
     }
-    fxFrame(dt);
+    fxFrame();
 
     // node dots on the sticks near the pointer (and the cut marks while cutting)
     const pos = dotGeo.attributes.position, col = dotGeo.attributes.color;
@@ -1056,7 +1080,7 @@ export function createBuilder(ctx) {
           const hot = g.snap && g.snap.rec === rec && (g.snap.cand.tn.index === nd.index ||
             (nd.kind === 'face' && g.snap.cand.tn.kind === 'face' && g.snap.cand.tn.t === nd.t));
           pos.setXYZ(n, nd.pos.x, nd.pos.y, nd.pos.z);
-          const c = hot ? DOT_HOT : DOT_IDLE;
+          const c = hot ? DOT_HOT : g.snap ? DOT_DIM : DOT_IDLE;
           col.setXYZ(n, c.r, c.g, c.b);
           const kd = nd.kind === 'end' ? 1 : 0;
           if (kinds.getX(n) !== kd){ kinds.setX(n, kd); kindMoved = true; }
@@ -1068,12 +1092,12 @@ export function createBuilder(ctx) {
     dotGeo.setDrawRange(0, n);
     pos.needsUpdate = true; col.needsUpdate = true;
     if (kindMoved) kinds.needsUpdate = true;
-    // a caught node swells 15%, easing at 18/s; the attribute uploads only when one moved
+    // a caught node swells 35%, easing at 18/s; the attribute uploads only when one moved
     const ease = reduced ? 1 : 1 - Math.exp(-dt * 18);
     let sizeMoved = false, h = 0;
     for (let i = 0; i < n; i++){
       const isHot = h < hotAt.length && hotAt[h] === i; if (isHot) h++;
-      const target = isHot ? base * 1.15 : base, cur = sizeAt.getX(i);
+      const target = isHot ? base * 1.35 : base, cur = sizeAt.getX(i);
       if (Math.abs(target - cur) > .01){ sizeAt.setX(i, cur + (target - cur) * ease); sizeMoved = true; }
     }
     if (sizeMoved) sizeAt.needsUpdate = true;
@@ -1118,6 +1142,8 @@ export function createBuilder(ctx) {
     arm, disarm, setPointer, clearPointer, turn, flip, fit, stand, place, pickUp, copyOf, attachTo,
     setNoSnap, parkFree, aimState, restoreAim, sceneChanged, surfaceTouch,
     worldNodes, frame, state, cutHover, cutCommit, cutClear, cutReady,
+    // dev hook: freeze the joint-made bead at an age in ms (null lets it run on the clock)
+    fxProbe(ms){ fx.probe = ms == null ? null : +ms; return fx.probe; },
     get armed(){ return g.part; }, get moving(){ return !!g.move; },
     get parked(){ return g.parked; }, set parked(v){ g.parked = !!v; emit(); },
     get dragging(){ return g.dragging; }, set dragging(v){ g.dragging = !!v; },

@@ -123,13 +123,18 @@ export function createMetrics(ctx) {
     el.appendChild(label);
     const mkBtn = (glyph, val) => {
       const b = document.createElement('button');
-      b.type = 'button'; b.textContent = glyph;
+      b.type = 'button';
+      // the thumbs come from the page's inked sprite (i-thumb-up / i-thumb-down), not emoji
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      svg.setAttribute('class', 'ico'); svg.setAttribute('aria-hidden', 'true');
+      const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+      use.setAttribute('href', `#${glyph}`); svg.appendChild(use); b.appendChild(svg);
       b.setAttribute('aria-label', val === 'up' ? 'yes, it felt intentional' : 'no, it fought me');
       b.addEventListener('click', () => { rate(val); dismiss(); });
       return b;
     };
-    el.appendChild(mkBtn('👍', 'up'));
-    el.appendChild(mkBtn('👎', 'down'));
+    el.appendChild(mkBtn('i-thumb-up', 'up'));
+    el.appendChild(mkBtn('i-thumb-down', 'down'));
     let gone = false;
     function dismiss(){
       if (gone) return; gone = true;
