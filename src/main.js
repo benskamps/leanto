@@ -670,7 +670,7 @@ export async function boot() {
     lastCanvasPointer = { x:e.clientX, y:e.clientY };
     builder.setNoSnap(e.altKey);
     mouseDown = { button:e.button, x:e.clientX, y:e.clientY, pointerId:e.pointerId, swallowed:false, shift:e.shiftKey,
-                  t:performance.now() };
+                  t:e.timeStamp };
     if (e.button !== 0) return;               // right / middle: the camera's (OrbitControls)
     const capture = () => { mouseDown.swallowed = true; swallow(e);
       try { canvas.setPointerCapture(e.pointerId); } catch (_) {} };
@@ -739,7 +739,7 @@ export async function boot() {
         selectRec(picked ? picked.rec : null);
       }
     } else if (md.button === 2 && Math.hypot(e.clientX - md.x, e.clientY - md.y) < 3 &&
-               performance.now() - md.t < 250){   // a quick right click (no orbit nudge) puts the part down
+               e.timeStamp - md.t < 250){   // a quick right click (no orbit nudge) puts the part down
       if (builder.armed) cancelPlacing();
       else if (cutRec) endCut();
       else if (selectedRec) selectRec(null);
