@@ -1,3 +1,47 @@
+## Builder controls: review fixes (2026-12-04, later)
+
+A phone and a desktop review of the click-together joints found one blocker and a handful
+of majors. What changed:
+
+- **Phone: a pinch never loses the fit.** One finger on the table no longer moves the ghost
+  at once; it waits for a 6 px drag or a 90 ms hold. A second finger in that time (or later
+  in the same gesture) puts the parked ghost and its joint back exactly.
+- **Phone: the ghost rides 64 px above the fingertip** (dot search included), on a thin
+  tether, so the thumb never hides what it places.
+- **Phone: the first ghost parks free on a clear patch of the mat**, never clicked onto the
+  starter pile and never blocked.
+- **Catch radius follows the dot spacing**: a dot reaches at most half way to its nearest
+  neighbour on screen (never under 7 px, never over 18 / 28 px). A phone shows dots only on
+  the nearest stick and the one the ghost is on.
+- **Fit ranking**: blocked fits last, then a foot on the mat, then the ghost's Stand mode
+  (lying = a level axis, standing = an upright one), then the face you point at over its
+  twin underneath. No apex on an end that points straight up or down. A joint pose may
+  graze the mat by up to 1.5 mm (a hanging leg a hair long), so a chair gets its legs.
+- **Desktop: hold Alt to place freely** (no snapping; a stick can lie beside another).
+  **T** flips a joint 180°. Each joint type keeps its turn across dots and placements.
+- Standing ghosts turn a broad face to the camera, so fence rails lap along the row.
+- Undo / redo keep a fresh ghost armed and keep stick ids (sticks.js takes a saved id).
+- Glue (the button) needs a real surface gap under 1.2 mm, not a centre-line distance.
+- Enter and Space after a mouse click on the tray now place and pick again (buttons drop
+  focus after a pointer click). A right-drag of 3 px or more, or one held past 250 ms, is
+  an orbit, not a cancel.
+- A free ghost no longer leaps across the table when the pointer skims over the build; free
+  parts stay on (or just off) the cutting mat.
+- Phone Cut parks a mark (starting at ½) and cuts on **✂ Cut here**, like ✓ Place.
+- Layout: the help sheet lives inside `#workbench` with a sticky header (the site's bars no
+  longer cover its close button); short landscape puts the placing bar beside the tray and
+  the daylight slider under Sound / Help; the slider's touch target is 44 px; the B badge
+  hides on touch; the context bar docks above the tray on phones and never covers its part,
+  and ignores the tap that opened it; Stand names what a tap does next.
+- Help shows mouse and keyboard side by side on desktop (with Copy, Delete, Move, nudge,
+  save / open, photo mode) and says click or tap to match the device.
+
+Declined, with reasons, in the review reply: a world-unit cap on the snap radius (Alt and the
+spacing rule cover the side-by-side case without making snapping stingy at the default
+zoom), keeping Cut active after a cut (which piece to keep cutting is ambiguous; the new
+piece is selected and X is one key away), auto-gluing fence crossings that miss by a few mm
+(a new joint kind, not a fix), and a long-press 90° Turn.
+
 ## How you build: click-together joints (2026-12-04)
 
 Why: Ben's verdict on the hold-and-aim controls was blunt: "the controls are horrible for a
