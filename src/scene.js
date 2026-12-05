@@ -438,9 +438,9 @@ export function createScene(ctx) {
   const dialWrap = document.createElement('label');
   dialWrap.className = 'daylight';
   dialWrap.title = 'Daylight: afternoon to evening';
-  dialWrap.innerHTML = '<span class="sr-only">Daylight</span><span class="sun" aria-hidden="true">☀</span>' +
+  dialWrap.innerHTML = '<span class="sr-only">Daylight</span><svg class="ico sun" aria-hidden="true"><use href="#i-sun"/></svg>' +
     '<input id="daylight" type="range" min="0" max="1" step="0.01" value="0">' +
-    '<span class="moon" aria-hidden="true">☾</span>';
+    '<svg class="ico moon" aria-hidden="true"><use href="#i-moon"/></svg>';
   const dial = dialWrap.querySelector('input');
   dial.addEventListener('input', () => setDaylight(parseFloat(dial.value)));
   (document.getElementById('workbench') || document.body).appendChild(dialWrap);

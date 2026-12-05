@@ -119,16 +119,29 @@ export async function boot() {
   const isSelectable = rec => !!rec && (sticks.includes(rec) || ragdollParts.includes(rec));
   function idleEmissive(rec){ return rec && rec === selectedRec ? SELECT_EMISSIVE : 0x000000; }
   const outlineMat = new THREE.LineBasicMaterial({ color:0xffb347, transparent:true, opacity:.95, depthTest:false });
+  // a 1 px line alone is lost in a pile, so the selected part also wears an amber rim with a
+  // thin dark edge outside it: two back-face hulls, the same language as the placing ghost
+  const rimMat = new THREE.MeshBasicMaterial({ color:0xffa93a, side:THREE.BackSide });
+  const rimEdgeMat = new THREE.MeshBasicMaterial({ color:0x2e1c0b, side:THREE.BackSide, transparent:true, opacity:.55, depthWrite:false });
   const edgeCache = new Map();
-  let outline = null;
+  let outline = null, rims = [];
   function setOutline(rec){
     if (outline){ outline.removeFromParent(); outline = null; }
+    for (const r of rims) r.removeFromParent();
+    rims = [];
     if (!rec || !rec.mesh) return;
     let eg = edgeCache.get(rec.mesh.geometry.uuid);
     if (!eg){ eg = new THREE.EdgesGeometry(rec.mesh.geometry, 30); edgeCache.set(rec.mesh.geometry.uuid, eg); }
     outline = new THREE.LineSegments(eg, outlineMat);
     outline.renderOrder = 25; outline.raycast = () => {};
     rec.mesh.add(outline);
+    const stick = sticks.includes(rec);
+    for (const [mat, sStick, sOther, order] of [[rimMat, [1.03, 2.4, 1.45], 1.1, 2], [rimEdgeMat, [1.045, 3.1, 1.7], 1.16, 1]]){
+      const hull = new THREE.Mesh(rec.mesh.geometry, mat);
+      if (stick) hull.scale.set(...sStick); else hull.scale.setScalar(sOther);
+      hull.renderOrder = order; hull.raycast = () => {};
+      rec.mesh.add(hull); rims.push(hull);
+    }
   }
   function selectRec(rec){
     if (rec && !isSelectable(rec)) rec = null;
@@ -169,8 +182,11 @@ export async function boot() {
 
   // ---------- the builder hooks: arm / place / cancel ----------
   let lastCanvasPointer = null;              // where the pointer last was over the table
+  ctx.onPlaceBlocked = () => workbench.warnBlocked();
+  ctx.onPlaced = (p) => workbench.placed(p);
   ctx.onBuilderChange = (s) => {
-    ctx.interaction.patch({ armed:s.armed, joint:s.joint, valid:s.valid, parked:s.parked, stand:s.stand, free:s.free,
+    ctx.interaction.patch({ armed:s.armed, joint:s.joint, valid:s.valid, parked:s.parked, stand:s.stand, free:s.free, posed:!!s.pose,
+      fitIndex:s.fitIndex, fits:s.fits, angle:s.angle,
       tool: s.armed ? 'place' : cutRec ? 'cut' : 'hand' });
     refreshContext();
   };
@@ -1156,6 +1172,7 @@ export async function boot() {
     pickPart(kind){ return pickPart(kind); },        // arm a tray part; picking it again disarms
     cancel(){ return cancelPlacing(); },
     ghost(){ return builder.state(); },
+    fxProbe(ms){ return builder.fxProbe(ms); },     // freeze the joint-made bead at an age (ms), or null
     nodes(id){                                       // world attach nodes of a stick, with screen px
       const rec = byId(id); if (!rec) return null;
       return builder.worldNodes(rec).map(n => ({ index:n.index, kind:n.kind, t:n.t, face:n.face ?? null, end:n.end ?? null,

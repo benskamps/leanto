@@ -76,7 +76,9 @@ export const JOINTS = [
 // ---------- parts ----------
 // Entry shape:
 //   kind      — stable id used by the tray, the api (pickPart) and the help panel
-//   label     — tray text;  icon — a short glyph;  key — desktop shortcut text
+//   label     — tray text;  short — a phone's tray tab (defaults to label)
+//   art       — the tray drawing: a symbol id in index.html's sprite;  icon — a glyph
+//               the tray falls back to when there is no art;  key — desktop shortcut text
 //   stick     — true when the part is a popsicle-stick piece (nodes, glue, cut, copy)
 //   runOk     — may be placed in RUN (the doll may; sticks wait for BUILD)
 //   poses     — free-placement poses away from any node (Stand cycles them)
@@ -86,9 +88,9 @@ export const JOINTS = [
 //   halfExtents(ctx, tpl) -> [hx, hy, hz] of the part's box (fit + clearance tests)
 //   ghostGeometry(ctx, tpl) -> THREE.BufferGeometry for the translucent preview
 //   spawn(ctx, pose, tpl) -> the placed record; pose = { pos, quat } in world space
-function stickPart(kind, label, icon, key, makeTemplate){
+function stickPart(kind, label, short, art, icon, key, makeTemplate){
   return {
-    kind, label, icon, key, stick: true, runOk: false,
+    kind, label, short, art, icon, key, stick: true, runOk: false,
     poses: ['lay', 'stand', 'lean'],
     nodes: stickNodes,
     template: makeTemplate,
@@ -107,12 +109,12 @@ const copyOf = from => ({ len: from.len, ends: from.ends.slice() });
 
 let dollGeo = null;
 export const PARTS = [
-  stickPart('stick', 'Stick', '▬', 'Space', (ctx, from) => from ? copyOf(from)
+  stickPart('stick', 'Stick', 'Stick', 'p-stick', '▬', 'Space', (ctx, from) => from ? copyOf(from)
     : { len: ctx.STICK.L * lenJitter(), ends: ['round', 'round'] }),
-  stickPart('half', 'Half stick', '▭', 'Shift+Space', (ctx, from) => from ? copyOf(from)
+  stickPart('half', 'Half stick', 'Half', 'p-half', '▭', 'Shift+Space', (ctx, from) => from ? copyOf(from)
     : { len: ctx.STICK.L * lenJitter() / 2, ends: ['round', 'square'] }),
   {
-    kind: 'doll', label: 'Doll', icon: '♙', key: 'K', stick: false, runOk: true,
+    kind: 'doll', label: 'Doll', short: 'Doll', art: 'p-doll', icon: '♙', key: 'K', stick: false, runOk: true,
     poses: [],
     nodes: () => [],
     template: () => ({ len: 0.24, ends: null }),
